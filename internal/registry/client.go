@@ -1,4 +1,4 @@
-// Package registry reads immutable OCI image metadata from configured HTTPS registries.
+// Package registry reads immutable OCI image metadata from HTTPS registries.
 package registry
 
 import (
@@ -33,30 +33,36 @@ type reason string
 
 func (r reason) Error() string { return string(r) }
 
-// Client resolves saved image digests using operator-configured registries.
+// Client resolves saved image digests over HTTPS, using system roots for public
+// registries and operator-configured overrides for private endpoints or credentials.
 type Client struct {
-	endpoints map[string]*endpoint
-	mu        sync.Mutex
-	labels    map[digest.Digest]map[string]string
+	endpoints    map[string]*endpoint
+	publicClient *http.Client
+	publicBlobs  *http.Client
+	publicErr    error
+	mu           sync.Mutex
+	labels       map[digest.Digest]map[string]string
 }
 
 type endpoint struct {
-	host       string
-	client     *http.Client
-	blobs      *http.Client
-	tokenHosts map[string]bool
-	auth       map[string]credential
-	setupErr   error
+	host              string
+	client            *http.Client
+	blobs             *http.Client
+	tokenHosts        map[string]bool
+	allowAnyTokenHost bool
+	auth              map[string]credential
+	setupErr          error
 }
 
 type credential struct {
 	user, password string
 }
 
-// New prepares each registry's TLS transport and inline credentials.
+// New prepares default public HTTPS transport and each configured registry's overrides.
 // A configuration error is isolated to the corresponding registry.
 func New(registries []config.Registry) *Client {
 	client := &Client{endpoints: map[string]*endpoint{}, labels: map[digest.Digest]map[string]string{}}
+	client.publicClient, client.publicBlobs, client.publicErr = newHTTPClients(config.Registry{})
 	for _, cfg := range registries {
 		host := authority(cfg.Host)
 		if _, exists := client.endpoints[host]; exists {
@@ -68,8 +74,37 @@ func New(registries []config.Registry) *Client {
 	return client
 }
 
+func newHTTPClients(cfg config.Registry) (client, blobs *http.Client, err error) {
+	roots, guard, err := transportPolicy(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	transport := &http.Transport{
+		DialContext: guard.dial, TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		DisableCompression: true, ResponseHeaderTimeout: fetchLimit, MaxResponseHeaderBytes: headerLimit,
+	}
+	return &http.Client{Transport: transport, CheckRedirect: rejectRedirect},
+		&http.Client{Transport: transport, CheckRedirect: blobRedirect},
+		nil
+}
+
+func defaultAPIHost(host string) string {
+	if host == "docker.io" || host == "index.docker.io" {
+		return "registry-1.docker.io"
+	}
+	return host
+}
+
 func newEndpoint(cfg config.Registry) *endpoint {
-	entry := &endpoint{host: authority(cfg.APIHost), tokenHosts: map[string]bool{}}
+	apiHost := authority(cfg.APIHost)
+	if apiHost == "" {
+		apiHost = defaultAPIHost(authority(cfg.Host))
+	}
+	entry := &endpoint{
+		host:              apiHost,
+		tokenHosts:        map[string]bool{},
+		allowAnyTokenHost: len(cfg.TokenHosts) == 0,
+	}
 	for _, host := range cfg.TokenHosts {
 		entry.tokenHosts[authority(host)] = true
 	}
@@ -77,22 +112,15 @@ func newEndpoint(cfg config.Registry) *endpoint {
 	if entry.setupErr != nil {
 		return entry
 	}
-	roots, guard, err := transportPolicy(cfg)
-	if err != nil {
-		entry.setupErr = err
-		return entry
-	}
-	transport := &http.Transport{
-		DialContext: guard.dial, TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
-		DisableCompression: true, ResponseHeaderTimeout: fetchLimit, MaxResponseHeaderBytes: headerLimit,
-	}
-	entry.client = &http.Client{Transport: transport, CheckRedirect: rejectRedirect}
-	entry.blobs = &http.Client{Transport: transport, CheckRedirect: blobRedirect}
+	entry.client, entry.blobs, entry.setupErr = newHTTPClients(cfg)
 	return entry
 }
 
 // Close releases idle registry connections.
 func (c *Client) Close() {
+	if c.publicClient != nil {
+		c.publicClient.CloseIdleConnections()
+	}
 	for _, entry := range c.endpoints {
 		if entry.client != nil {
 			entry.client.CloseIdleConnections()
@@ -107,9 +135,18 @@ func (c *Client) Labels(ctx context.Context, task domain.RunTask) (map[string]st
 		return nil, reason("image_reference_invalid")
 	}
 	host := authority(reference.Domain(named))
+	if host == "" {
+		return nil, reason("image_reference_invalid")
+	}
 	entry := c.endpoints[host]
 	if entry == nil {
-		return nil, reason("registry_not_configured")
+		entry = &endpoint{
+			host:              defaultAPIHost(host),
+			client:            c.publicClient,
+			blobs:             c.publicBlobs,
+			allowAnyTokenHost: true,
+			setupErr:          c.publicErr,
+		}
 	}
 	if entry.setupErr != nil {
 		return nil, entry.setupErr

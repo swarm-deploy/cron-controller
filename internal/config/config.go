@@ -26,7 +26,7 @@ type Config struct {
 	HealthServer HealthServer `yaml:"healthServer"`
 	// GRPC configures the optional gRPC API.
 	GRPC GRPC `yaml:"grpc"`
-	// Registries configures allowed OCI registry endpoints.
+	// Registries optionally configures private OCI registries, custom CAs, allowed CIDRs, or credentials.
 	Registries []Registry `yaml:"registries"`
 	// Log controls JSON log verbosity.
 	Log Log `yaml:"log"`

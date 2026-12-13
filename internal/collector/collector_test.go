@@ -232,12 +232,12 @@ func TestCollectorSkipsTerminalRuleDecisions(t *testing.T) {
 	assert.ErrorIs(t, err, storage.ErrNotFound)
 	snapshot := domain.At(f.now)
 	require.NoError(t, f.store.SaveTask(t.Context(), domain.RunTask{
-		ID: "no-registry", RunID: "run", Image: "postgres-backup:1.0", RulesSource: artifacts.Unknown,
+		ID: "missing-digest", RunID: "run", Image: "postgres-backup:1.0", RulesSource: artifacts.Unknown,
 		CollectionStatus: domain.CollectionPending, CreatedAt: snapshot, FinishedAt: &snapshot,
 	}))
 	result := f.attempt()
 	assert.Equal(t, domain.CollectionUnavailable, result.CollectionStatus)
-	assert.Equal(t, "registry_not_configured", *result.CollectionReason)
+	assert.Equal(t, "image_digest_missing", *result.CollectionReason)
 }
 
 func TestProjectionLimitsAndSensitiveDiagnostics(t *testing.T) {

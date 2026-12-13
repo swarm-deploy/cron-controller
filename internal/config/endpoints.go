@@ -52,7 +52,7 @@ func readable(path string) error {
 }
 
 func (r Registry) validate() error {
-	if !validAuthority(r.Host) || !validAuthority(r.APIHost) {
+	if !validAuthority(r.Host) || (r.APIHost != "" && !validAuthority(r.APIHost)) {
 		return errors.New("host and apiHost must be valid host authorities")
 	}
 	for _, host := range r.TokenHosts {

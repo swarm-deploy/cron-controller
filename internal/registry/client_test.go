@@ -77,19 +77,89 @@ func TestRegistryAddressPolicy(t *testing.T) {
 	assert.True(t, (guardedDialer{}).permits(netip.MustParseAddr("1.1.1.1")))
 }
 
-func TestRegistryLookupRequiresConfiguredAuthorityAndDigest(t *testing.T) {
+func TestRegistryLookupUsesDefaultPublicAPIHostsAndRequiresDigest(t *testing.T) {
 	client := New(nil)
-	for _, image := range []string{"postgres-backup:1.0", "library/alpine", "user/repo", "registry.test:5000/repo"} {
+	t.Cleanup(client.Close)
+	for _, image := range []string{"postgres-backup:1.0", "library/alpine", "user/repo", "ghcr.io/org/app:1", "registry.test:5000/repo"} {
 		_, err := client.Labels(t.Context(), domain.RunTask{Image: image})
-		assert.ErrorIs(t, err, reason("registry_not_configured"))
-	}
-	configured := New([]config.Registry{{Host: "DOCKER.IO", APIHost: "registry.test"}})
-	for _, image := range []string{"postgres-backup:1.0", "library/alpine", "user/repo"} {
-		_, err := configured.Labels(t.Context(), domain.RunTask{Image: image})
 		assert.ErrorIs(t, err, reason("image_digest_missing"))
 	}
-	_, err := configured.Labels(t.Context(), domain.RunTask{Image: "docker.io:443/library/alpine"})
-	assert.ErrorIs(t, err, reason("registry_not_configured"))
+	assert.Equal(t, "registry-1.docker.io", defaultAPIHost("docker.io"))
+	assert.Equal(t, "registry-1.docker.io", defaultAPIHost("index.docker.io"))
+	assert.Equal(t, "ghcr.io", defaultAPIHost("ghcr.io"))
+
+	configured := New([]config.Registry{{Host: "DOCKER.IO"}})
+	t.Cleanup(configured.Close)
+	assert.Equal(t, "registry-1.docker.io", configured.endpoints["docker.io"].host)
+	assert.True(t, configured.endpoints["docker.io"].allowAnyTokenHost)
+}
+
+func TestUnconfiguredPublicRegistrySupportsAnonymousBearerAndBlocksPrivateIPs(t *testing.T) {
+	imageConfig := digest.FromString(configJSON)
+	manifest := manifestBytes(t, imageConfig)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Host {
+		case "token.test":
+			assert.Equal(t, "repository:org/app:pull", r.URL.Query().Get("scope"))
+			_, _ = io.WriteString(w, `{"access_token":"anon-token"}`)
+		case "ghcr.io":
+			switch {
+			case strings.Contains(r.URL.Path, "/blobs/") && r.Header.Get("Authorization") == "Bearer anon-token":
+				_, _ = io.WriteString(w, configJSON)
+			case r.Header.Get("Authorization") == "Bearer anon-token":
+				_, _ = w.Write(manifest)
+			default:
+				w.Header().Set("WWW-Authenticate", `Bearer realm="https://token.test/token",service="ghcr.io"`)
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		default:
+			t.Errorf("unexpected request to %s", r.Host)
+		}
+	})
+	ca := testutil.NewCA(t)
+	cert, _, _ := ca.Issue(t, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, "ghcr.io", "token.test")
+	listener := bufconn.Listen(1 << 20)
+	server := &http.Server{Handler: handler, ErrorLog: nil}
+	done := make(chan error, 1)
+	go func() {
+		done <- server.Serve(tls.NewListener(listener, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}))
+	}()
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = listener.Close()
+		err := <-done
+		assert.True(t, errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed), "%v", err)
+	})
+
+	client := New(nil)
+	t.Cleanup(client.Close)
+	guard := guardedDialer{
+		resolve: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+			if host == "private.internal" {
+				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+			}
+			return []netip.Addr{netip.MustParseAddr("93.184.215.14")}, nil
+		},
+		connect: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		},
+	}
+	transport := &http.Transport{
+		DialContext: guard.dial, TLSClientConfig: &tls.Config{RootCAs: ca.Pool, MinVersion: tls.VersionTLS12},
+	}
+	client.publicClient = &http.Client{Transport: transport, CheckRedirect: rejectRedirect}
+	client.publicBlobs = &http.Client{Transport: transport, CheckRedirect: blobRedirect}
+
+	labels, err := client.Labels(t.Context(), domain.RunTask{
+		Image: "ghcr.io/org/app:1", ImageDigest: digest.FromBytes(manifest).String(),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{artifacts.MappingLabel: "{db: name}"}, labels)
+
+	_, err = client.Labels(t.Context(), domain.RunTask{
+		Image: "private.internal/org/app:1", ImageDigest: digest.FromBytes(manifest).String(),
+	})
+	require.ErrorIs(t, err, reason("registry_address_blocked"))
 }
 
 func TestRegistryCredentialsFailClosed(t *testing.T) {

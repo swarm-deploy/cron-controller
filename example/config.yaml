@@ -18,11 +18,9 @@ healthServer:
 #     clientCAFile: /etc/cron-controller/tls/client-ca.pem
 #     clientDNSName: swarm-deploy.example
 #
-# Allow immutable image config lookups for these registry authorities.
+# Optional overrides for private OCI registries, custom CAs, CIDR allowlists, or credentials.
+# Public HTTPS registries work without configuration (private/link-local IPs stay blocked by default).
 # registries:
-#   - host: docker.io
-#     apiHost: registry-1.docker.io
-#     tokenHosts: [auth.docker.io]
 #   - host: registry.example:5000
 #     apiHost: registry.example:5000
 #     tokenHosts: [registry.example:5000]

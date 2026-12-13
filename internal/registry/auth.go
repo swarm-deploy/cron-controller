@@ -123,8 +123,8 @@ func (s *session) bearer(ctx context.Context, challenge string) (string, error) 
 		return "", err
 	}
 	realm, err := url.Parse(params["realm"])
-	if err != nil || realm.Scheme != "https" || realm.User != nil || realm.Fragment != "" ||
-		!s.endpoint.tokenHosts[authority(realm.Host)] {
+	if err != nil || realm.Scheme != "https" || realm.Host == "" || realm.User != nil || realm.Fragment != "" ||
+		(!s.endpoint.allowAnyTokenHost && !s.endpoint.tokenHosts[authority(realm.Host)]) {
 		return "", reason("registry_token_host_forbidden")
 	}
 	query := url.Values{"scope": {"repository:" + s.repo + ":pull"}}
