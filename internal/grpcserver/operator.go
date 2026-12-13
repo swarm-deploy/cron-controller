@@ -14,7 +14,7 @@ import (
 	pb "github.com/swarm-deploy/cron-controller/pkg/grpc-api/croncontroller/v1"
 )
 
-const rpcDomain = "croncontroller.v1"
+const rpcDomain = "swarm_deploy.croncontroller.v1"
 
 // GetLaunchPreview returns the allowlisted launch inputs and admission decision.
 func (s *Server) GetLaunchPreview(

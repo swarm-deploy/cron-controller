@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package croncontroller.v1;
+package swarm_deploy.croncontroller.v1;
 
 option go_package = "github.com/swarm-deploy/cron-controller/pkg/grpc-api/croncontroller/v1;croncontrollerv1";
 

@@ -19,14 +19,14 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	CronControllerService_ListJobs_FullMethodName         = "/croncontroller.v1.CronControllerService/ListJobs"
-	CronControllerService_ListRuns_FullMethodName         = "/croncontroller.v1.CronControllerService/ListRuns"
-	CronControllerService_GetRun_FullMethodName           = "/croncontroller.v1.CronControllerService/GetRun"
-	CronControllerService_ListRunArtifacts_FullMethodName = "/croncontroller.v1.CronControllerService/ListRunArtifacts"
-	CronControllerService_GetTaskLogs_FullMethodName      = "/croncontroller.v1.CronControllerService/GetTaskLogs"
-	CronControllerService_GetLaunchPreview_FullMethodName = "/croncontroller.v1.CronControllerService/GetLaunchPreview"
-	CronControllerService_StartRun_FullMethodName         = "/croncontroller.v1.CronControllerService/StartRun"
-	CronControllerService_ResolveRun_FullMethodName       = "/croncontroller.v1.CronControllerService/ResolveRun"
+	CronControllerService_ListJobs_FullMethodName         = "/swarm_deploy.croncontroller.v1.CronControllerService/ListJobs"
+	CronControllerService_ListRuns_FullMethodName         = "/swarm_deploy.croncontroller.v1.CronControllerService/ListRuns"
+	CronControllerService_GetRun_FullMethodName           = "/swarm_deploy.croncontroller.v1.CronControllerService/GetRun"
+	CronControllerService_ListRunArtifacts_FullMethodName = "/swarm_deploy.croncontroller.v1.CronControllerService/ListRunArtifacts"
+	CronControllerService_GetTaskLogs_FullMethodName      = "/swarm_deploy.croncontroller.v1.CronControllerService/GetTaskLogs"
+	CronControllerService_GetLaunchPreview_FullMethodName = "/swarm_deploy.croncontroller.v1.CronControllerService/GetLaunchPreview"
+	CronControllerService_StartRun_FullMethodName         = "/swarm_deploy.croncontroller.v1.CronControllerService/StartRun"
+	CronControllerService_ResolveRun_FullMethodName       = "/swarm_deploy.croncontroller.v1.CronControllerService/ResolveRun"
 )
 
 // CronControllerServiceClient is the client API for CronControllerService service.
@@ -362,7 +362,7 @@ func _CronControllerService_ResolveRun_Handler(srv interface{}, ctx context.Cont
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
 var CronControllerService_ServiceDesc = grpc.ServiceDesc{
-	ServiceName: "croncontroller.v1.CronControllerService",
+	ServiceName: "swarm_deploy.croncontroller.v1.CronControllerService",
 	HandlerType: (*CronControllerServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
 		{
