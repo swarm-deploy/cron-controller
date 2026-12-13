@@ -19,7 +19,7 @@ func (e *Engine) reconcile(ctx context.Context, obsFailed *atomic.Bool) error {
 	if listErr != nil {
 		return listErr
 	}
-	return e.runPollItems(ctx, groupPollWork(runs, nil), false, obsFailed)
+	return e.runPollItems(ctx, runs, nil, obsFailed)
 }
 
 func (e *Engine) reconcileRun(ctx context.Context, run domain.Run, obsFailed *atomic.Bool) error {

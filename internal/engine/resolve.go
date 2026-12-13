@@ -116,7 +116,7 @@ func safeResolution(run domain.Run, observed observation, saved []domain.RunTask
 	if observed.deleted {
 		return true
 	}
-	_, idle := observed.idle()
+	_, idle := observed.idleAfterTerminalCheck()
 	return idle && observed.service.Version.Index > value(run.ServiceVersionBefore)
 }
 
@@ -127,24 +127,14 @@ func (e *Engine) checkManualResolution(
 	if err != nil {
 		return observation{}, false, err
 	}
-	observed, ok := e.observeForResolution(ctx, run.ServiceID, saved)
-	if !ok || !safeManualResolution(run, observed, saved) {
-		return observed, false, nil
+	// A failed Docker observation cannot establish that the slot is safe to release.
+	observed, observeErr := e.observe(ctx, run.ServiceID, true, saved)
+	safe := observeErr == nil && safeManualResolution(run, observed, saved)
+	if safe && job.CurrentServiceID != nil && *job.CurrentServiceID != run.ServiceID {
+		current, currentErr := e.observe(ctx, *job.CurrentServiceID, true, nil)
+		safe = currentErr == nil && safeCurrentBinding(current, *job.CurrentServiceID)
 	}
-	if job.CurrentServiceID != nil && *job.CurrentServiceID != run.ServiceID {
-		current, currentOK := e.observeForResolution(ctx, *job.CurrentServiceID, nil)
-		if !currentOK || !safeCurrentBinding(current, *job.CurrentServiceID) {
-			return observed, false, nil
-		}
-	}
-	return observed, true, nil
-}
-
-func (e *Engine) observeForResolution(
-	ctx context.Context, serviceID string, saved []domain.RunTask,
-) (observation, bool) {
-	observed, err := e.observe(ctx, serviceID, true, saved)
-	return observed, err == nil
+	return observed, safe, nil
 }
 
 func safeManualResolution(run domain.Run, observed observation, saved []domain.RunTask) bool {
@@ -153,7 +143,7 @@ func safeManualResolution(run domain.Run, observed observation, saved []domain.R
 		return false
 	}
 	for _, task := range saved {
-		if _, present := seen[task.ID]; present || observed.savedTerminal(task) {
+		if _, present := seen[task.ID]; present {
 			continue
 		}
 		if task.NodeID != "" && observed.nodes[task.NodeID].Status.State != swarm.NodeStateReady {
@@ -163,7 +153,7 @@ func safeManualResolution(run domain.Run, observed observation, saved []domain.R
 	if observed.deleted {
 		return true
 	}
-	_, idle := observed.idle()
+	_, idle := observed.idleAfterTerminalCheck()
 	return idle && observed.service.Version.Index > value(run.ServiceVersionBefore)
 }
 
@@ -174,7 +164,7 @@ func safeCurrentBinding(observed observation, serviceID string) bool {
 	if observed.deleted {
 		return true
 	}
-	_, idle := observed.idle()
+	_, idle := observed.idleAfterTerminalCheck()
 	return idle
 }
 

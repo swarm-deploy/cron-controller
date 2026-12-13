@@ -107,6 +107,10 @@ func (o observation) idle() (string, bool) {
 	if o.deleted || !o.allTerminal(o.service.ID, nil) {
 		return "", false
 	}
+	return o.idleAfterTerminalCheck()
+}
+
+func (o observation) idleAfterTerminalCheck() (string, bool) {
 	replicas := o.service.Spec.Mode.Replicated
 	if replicas == nil || replicas.Replicas == nil || *replicas.Replicas > 1 {
 		return "", false
@@ -171,18 +175,13 @@ func confirmedExitedEvidence(task swarm.Task) bool {
 	if !terminalEvidence(task) {
 		return false
 	}
-	switch task.Status.State {
+	switch task.Status.State { //nolint:exhaustive // Only positive exit evidence is accepted.
 	case swarm.TaskStateComplete:
 		return task.Status.ContainerStatus == nil || task.Status.ContainerStatus.ExitCode == 0
 	case swarm.TaskStateFailed:
 		return true
 	case swarm.TaskStateRejected:
 		return task.Status.ContainerStatus == nil || task.Status.ContainerStatus.ContainerID == ""
-	case swarm.TaskStateNew, swarm.TaskStateAllocated, swarm.TaskStatePending,
-		swarm.TaskStateAssigned, swarm.TaskStateAccepted, swarm.TaskStatePreparing,
-		swarm.TaskStateReady, swarm.TaskStateStarting, swarm.TaskStateRunning,
-		swarm.TaskStateShutdown, swarm.TaskStateRemove, swarm.TaskStateOrphaned:
-		return false
 	default:
 		return false
 	}

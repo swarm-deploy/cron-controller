@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"testing"
@@ -109,6 +110,15 @@ func TestInventoryChangesResetSchedule(t *testing.T) {
 			assert.Equal(t, string(tc.reason), value(events[0].Reason))
 			assert.Equal(t, job.NextDueAt, events[0].GapFrom)
 			assert.Equal(t, f.now, events[0].GapTo.Time)
+
+			// An earlier poll must not advance the replacement schedule.
+			if updated.NextDueAt != nil {
+				f.now = updated.NextDueAt.Time
+				require.NoError(t, f.engine.processJobDue(f.ctx, job, true, nil))
+				current, readErr := f.store.Job(f.ctx, job.ID)
+				require.NoError(t, readErr)
+				assert.Equal(t, updated.NextDueAt, current.NextDueAt)
+			}
 		})
 	}
 }
@@ -576,97 +586,61 @@ func TestSpecChangeBetweenDiscoveryAndDue(t *testing.T) {
 }
 
 func TestDueJobsPrioritizedAheadOfBackgroundReconciles(t *testing.T) {
-	const bgCount = 48
 	f := newFixture(t)
-	services, bgIDs := seedBackgroundAndDueServices(f, bgCount)
+	free, held := dailyAt0001(), dailyAt0001()
+	free.ID, free.Spec.Name = "free", "free"
+	held.ID, held.Spec.Name = "held", "held"
+	services := []swarm.Service{free, held}
+	gate, dispatched := make(chan struct{}), make(chan struct{})
+	for i := range maxPollWorkers {
+		bg := service(0)
+		bg.ID = fmt.Sprintf("bg-%d", i)
+		bg.Spec.Name = bg.ID
+		bg.Spec.Labels[validator.ScheduleLabel] = "0 12 * * *"
+		services = append(services, bg)
+		f.docker.EXPECT().InspectService(gomock.Any(), bg.ID).DoAndReturn(
+			func(context.Context, string) (swarm.Service, error) {
+				<-gate
+				return swarm.Service{}, context.DeadlineExceeded
+			})
+	}
 	f.expectStartup(services...)
 	require.NoError(t, f.engine.Start(f.ctx))
-
-	jobsByName := loadJobsByName(t, f)
-	for _, svcID := range bgIDs {
-		job := jobsByName[svcID]
-		held := newRun(job, svcID, domain.Manual, f.now)
-		held.Stage = domain.Dispatched
-		require.NoError(t, f.store.InsertRun(f.ctx, held))
+	jobs, err := f.store.Jobs(f.ctx)
+	require.NoError(t, err)
+	byName := map[string]domain.Job{}
+	for _, job := range jobs {
+		byName[job.ServiceName] = job
+		if job.ServiceName == free.Spec.Name {
+			continue
+		}
+		run := newRun(job, *job.CurrentServiceID, domain.Manual, f.now)
+		run.Stage = domain.Dispatched
+		require.NoError(t, f.store.InsertRun(f.ctx, run))
 	}
-	dueHeldJob := jobsByName["due-held"]
-	dueHeldRun := newRun(dueHeldJob, "due-held", domain.Manual, f.now)
-	dueHeldRun.Stage = domain.Dispatched
-	require.NoError(t, f.store.InsertRun(f.ctx, dueHeldRun))
-	dueFreeJob := jobsByName["due-free"]
-
-	bgGate := make(chan struct{})
-	dueDispatched := make(chan struct{})
-	setupPriorityMocks(f, services, bgGate, dueDispatched)
-
-	f.now = dueFreeJob.NextDueAt.Time
-	pollDone := make(chan error, 1)
-	go func() { pollDone <- f.engine.Poll(f.ctx) }()
-
+	f.expectObservation(held, nil)
+	f.expectObservation(free, nil)
+	f.docker.EXPECT().UpdateService(gomock.Any(), free.ID, free.Version, gomock.Any()).DoAndReturn(
+		func(context.Context, string, swarm.Version, swarm.ServiceSpec) error {
+			close(dispatched)
+			return nil
+		})
+	f.now = byName["free"].NextDueAt.Time
+	done := make(chan error, 1)
+	go func() { done <- f.engine.Poll(f.ctx) }()
 	select {
-	case <-dueDispatched:
+	case <-dispatched:
 	case <-time.After(5 * time.Second):
-		close(bgGate)
-		t.Fatal("due job was starved by background reconciles")
+		close(gate)
+		t.Fatal("due job starved")
 	}
-	close(bgGate)
-	require.NoError(t, <-pollDone)
-
-	freeRun, err := f.store.RunForDue(f.ctx, dueFreeJob.ID, *dueFreeJob.NextDueAt)
+	close(gate)
+	require.NoError(t, <-done)
+	freeRun, err := f.store.RunForDue(f.ctx, byName["free"].ID, *byName["free"].NextDueAt)
 	require.NoError(t, err)
 	assert.Equal(t, domain.Pending, freeRun.Status)
-	skippedRun, err := f.store.RunForDue(f.ctx, dueHeldJob.ID, *dueHeldJob.NextDueAt)
+	skippedRun, err := f.store.RunForDue(f.ctx, byName["held"].ID, *byName["held"].NextDueAt)
 	require.NoError(t, err)
 	assert.Equal(t, domain.Skipped, skippedRun.Status)
 	assert.Equal(t, domain.PreviousUncertain, value(skippedRun.Reason))
-}
-
-func seedBackgroundAndDueServices(f *fixture, bgCount int) ([]swarm.Service, []string) {
-	services := make([]swarm.Service, 0, bgCount+2)
-	bgIDs := make([]string, 0, bgCount)
-	for i := range bgCount {
-		svc := service(0)
-		svc.ID = "bg-" + string(rune('a'+i/26)) + string(rune('a'+i%26))
-		svc.Spec.Name = svc.ID
-		svc.Spec.Labels[validator.ScheduleLabel] = "0 12 * * *"
-		services = append(services, svc)
-		bgIDs = append(bgIDs, svc.ID)
-	}
-	dueFree := dailyAt0001()
-	dueFree.ID, dueFree.Spec.Name = "due-free", "due-free"
-	dueHeld := dailyAt0001()
-	dueHeld.ID, dueHeld.Spec.Name = "due-held", "due-held"
-	return append(services, dueFree, dueHeld), bgIDs
-}
-
-func loadJobsByName(t *testing.T, f *fixture) map[string]domain.Job {
-	t.Helper()
-	jobs, err := f.store.Jobs(f.ctx)
-	require.NoError(t, err)
-	out := make(map[string]domain.Job, len(jobs))
-	for _, job := range jobs {
-		out[job.ServiceName] = job
-	}
-	return out
-}
-
-func setupPriorityMocks(
-	f *fixture, services []swarm.Service, bgGate <-chan struct{}, dueDispatched chan<- struct{},
-) {
-	dueFree := services[len(services)-2]
-	dueHeld := services[len(services)-1]
-	f.expectObservation(dueFree, nil)
-	f.docker.EXPECT().UpdateService(gomock.Any(), dueFree.ID, dueFree.Version, gomock.Any()).DoAndReturn(
-		func(context.Context, string, swarm.Version, swarm.ServiceSpec) error {
-			close(dueDispatched)
-			return nil
-		}).Times(1)
-	f.expectObservation(dueHeld, nil)
-	for _, bg := range services[:len(services)-2] {
-		f.docker.EXPECT().InspectService(gomock.Any(), bg.ID).DoAndReturn(
-			func(context.Context, string) (swarm.Service, error) {
-				<-bgGate
-				return swarm.Service{}, context.DeadlineExceeded
-			}).Times(1)
-	}
 }

@@ -203,233 +203,132 @@ func TestSafeIdlePreparation(t *testing.T) {
 }
 
 func TestIdempotencyKeySerializedAcrossJobsAndOperations(t *testing.T) {
-	setupTwoJobs := func(t *testing.T, withUnknownB bool) (*fixture, swarm.Service, swarm.Service, domain.Job, domain.Job, domain.Run) {
-		t.Helper()
-		f := newFixture(t)
-		svcA := service(0)
-		svcA.ID, svcA.Spec.Name = "svc-a", "job-a"
-		svcB := service(0)
-		svcB.ID, svcB.Spec.Name = "svc-b", "job-b"
-		f.expectStartup(svcA, svcB)
-		require.NoError(t, f.engine.Start(f.ctx))
+	for _, tc := range []struct {
+		first, second string
+		parallel      bool
+	}{
+		{"start", "resolve", false},
+		{"resolve", "start", false},
+		{"start", "stale", false},
+		{"start", "other", true},
+	} {
+		t.Run(tc.first+" then "+tc.second, func(t *testing.T) {
+			f := newFixture(t)
+			a, b := service(0), service(0)
+			a.ID, a.Spec.Name = "svc-a", "job-a"
+			b.ID, b.Spec.Name = "svc-b", "job-b"
+			f.expectStartup(a, b)
+			require.NoError(t, f.engine.Start(f.ctx))
+			jobs, err := f.store.Jobs(f.ctx)
+			require.NoError(t, err)
+			require.Len(t, jobs, 2)
+			jobA, jobB := jobs[0], jobs[1] // Jobs sorts by service name.
 
-		jobs, err := f.store.Jobs(f.ctx)
-		require.NoError(t, err)
-		var jobA, jobB domain.Job
-		for _, job := range jobs {
-			if job.ServiceName == "job-a" {
-				jobA = job
-			} else {
-				jobB = job
+			unknown := newRun(jobB, b.ID, domain.Manual, f.now)
+			if tc.first == "resolve" || tc.second == "resolve" {
+				unknown.Status = domain.Unknown
+				unknown.ServiceVersionBefore = new(b.Version.Index)
+				require.NoError(t, f.store.InsertRun(f.ctx, unknown))
+				b.Version.Index++
 			}
-		}
-		var unknownRun domain.Run
-		if withUnknownB {
-			unknownRun = newRun(jobB, svcB.ID, domain.Manual, f.now)
-			unknownRun.Status = domain.Unknown
-			unknownRun.ServiceVersionBefore = new(svcB.Version.Index)
-			require.NoError(t, f.store.InsertRun(f.ctx, unknownRun))
-			svcB.Version.Index++
-		}
-		return f, svcA, svcB, jobA, jobB, unknownRun
+
+			call := func(op string) (domain.Run, error) {
+				switch op {
+				case "resolve":
+					return f.engine.ResolveRun(f.ctx, ResolveRunRequest{
+						RunID: unknown.ID, ServiceID: b.ID, ServiceVersion: &b.Version.Index,
+						Actor: "op", Reason: "verified", IdempotencyKey: "shared-key",
+					})
+				case "stale":
+					req := request(jobB, b, "shared-key")
+					req.ServiceVersion--
+					return f.engine.StartRun(f.ctx, req)
+				case "other":
+					return f.engine.StartRun(f.ctx, request(jobB, b, "other-key"))
+				default:
+					return f.engine.StartRun(f.ctx, request(jobA, a, "shared-key"))
+				}
+			}
+
+			entered, release := make(chan struct{}), make(chan struct{})
+			pause := func(svc swarm.Service) {
+				f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).DoAndReturn(
+					func(context.Context, string) (swarm.Service, error) {
+						close(entered)
+						<-release
+						return svc, nil
+					})
+			}
+			expectUpdate := func(svc swarm.Service) {
+				f.expectObservation(svc, nil)
+				f.docker.EXPECT().UpdateService(gomock.Any(), svc.ID, svc.Version, gomock.Any()).Return(nil)
+			}
+			if tc.first == "resolve" {
+				pause(b)
+				f.docker.EXPECT().ListTasks(gomock.Any(), b.ID).Return(nil, nil)
+				f.docker.EXPECT().InspectService(gomock.Any(), b.ID).Return(b, nil)
+			} else {
+				pause(a)
+				expectUpdate(a)
+			}
+			if tc.parallel {
+				f.docker.EXPECT().InspectService(gomock.Any(), b.ID).Return(b, nil)
+				expectUpdate(b)
+			}
+
+			type result struct {
+				run domain.Run
+				err error
+			}
+			async := func(op string) <-chan result {
+				ch := make(chan result, 1)
+				go func() {
+					run, err := call(op)
+					ch <- result{run, err}
+				}()
+				return ch
+			}
+
+			first := async(tc.first)
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				close(release)
+				t.Fatal("first operation did not reach service inspection")
+			}
+			second := async(tc.second)
+			if tc.parallel {
+				select {
+				case r := <-second:
+					close(release)
+					require.NoError(t, r.err)
+				case <-time.After(5 * time.Second):
+					close(release)
+					t.Fatal("independent job blocked")
+				}
+			} else {
+				close(release)
+				var opErr *domain.OperationError
+				require.ErrorAs(t, (<-second).err, &opErr)
+				require.Equal(t, domain.IdempotencyConflict, opErr.Code)
+			}
+			accepted := <-first
+			require.NoError(t, accepted.err)
+			if tc.first == "resolve" {
+				require.False(t, accepted.run.HoldsSlot)
+				_, err := f.store.RunByKey(f.ctx, "shared-key")
+				require.ErrorIs(t, err, storage.ErrNotFound)
+			} else {
+				require.Equal(t, domain.Pending, accepted.run.Status)
+			}
+			if tc.second == "resolve" {
+				saved, err := f.store.Run(f.ctx, unknown.ID)
+				require.NoError(t, err)
+				require.True(t, saved.HoldsSlot)
+			}
+			replay, err := call(tc.first)
+			require.NoError(t, err)
+			require.Equal(t, accepted.run.ID, replay.ID)
+		})
 	}
-
-	t.Run("StartRun(A, K) followed by concurrent ResolveRun(B, K)", func(t *testing.T) {
-		f, svcA, svcB, jobA, _, unknownB := setupTwoJobs(t, true)
-		enteredA := make(chan struct{})
-		releaseA := make(chan struct{})
-
-		f.docker.EXPECT().InspectService(gomock.Any(), svcA.ID).DoAndReturn(
-			func(context.Context, string) (swarm.Service, error) {
-				close(enteredA)
-				<-releaseA
-				return svcA, nil
-			})
-		f.expectObservation(svcA, nil)
-		f.docker.EXPECT().UpdateService(gomock.Any(), svcA.ID, svcA.Version, gomock.Any()).Return(nil).Times(1)
-
-		startCh := make(chan struct {
-			run domain.Run
-			err error
-		}, 1)
-		go func() {
-			r, err := f.engine.StartRun(f.ctx, request(jobA, svcA, "shared-key"))
-			startCh <- struct {
-				run domain.Run
-				err error
-			}{r, err}
-		}()
-
-		<-enteredA
-		resolveCh := make(chan error, 1)
-		go func() {
-			_, err := f.engine.ResolveRun(f.ctx, ResolveRunRequest{
-				RunID: unknownB.ID, ServiceID: svcB.ID, ServiceVersion: &svcB.Version.Index,
-				Actor: "op", Reason: "verified", IdempotencyKey: "shared-key",
-			})
-			resolveCh <- err
-		}()
-		close(releaseA)
-
-		resA := <-startCh
-		require.NoError(t, resA.err)
-		assert.Equal(t, domain.Pending, resA.run.Status)
-
-		resB := <-resolveCh
-		var opErr *domain.OperationError
-		require.ErrorAs(t, resB, &opErr)
-		assert.Equal(t, domain.IdempotencyConflict, opErr.Code)
-
-		kept, err := f.store.Run(f.ctx, unknownB.ID)
-		require.NoError(t, err)
-		assert.True(t, kept.HoldsSlot)
-
-		replay, err := f.engine.StartRun(f.ctx, request(jobA, svcA, "shared-key"))
-		require.NoError(t, err)
-		assert.Equal(t, resA.run.ID, replay.ID)
-	})
-
-	t.Run("ResolveRun(B, K) followed by concurrent StartRun(A, K)", func(t *testing.T) {
-		f, svcA, svcB, jobA, _, unknownB := setupTwoJobs(t, true)
-		enteredB := make(chan struct{})
-		releaseB := make(chan struct{})
-
-		gomock.InOrder(
-			f.docker.EXPECT().InspectService(gomock.Any(), svcB.ID).DoAndReturn(
-				func(context.Context, string) (swarm.Service, error) {
-					close(enteredB)
-					<-releaseB
-					return svcB, nil
-				}),
-			f.docker.EXPECT().ListTasks(gomock.Any(), svcB.ID).Return(nil, nil),
-			f.docker.EXPECT().InspectService(gomock.Any(), svcB.ID).Return(svcB, nil),
-		)
-
-		resolveCh := make(chan struct {
-			run domain.Run
-			err error
-		}, 1)
-		go func() {
-			r, err := f.engine.ResolveRun(f.ctx, ResolveRunRequest{
-				RunID: unknownB.ID, ServiceID: svcB.ID, ServiceVersion: &svcB.Version.Index,
-				Actor: "op", Reason: "verified", IdempotencyKey: "shared-key",
-			})
-			resolveCh <- struct {
-				run domain.Run
-				err error
-			}{r, err}
-		}()
-
-		<-enteredB
-		startCh := make(chan error, 1)
-		go func() {
-			_, err := f.engine.StartRun(f.ctx, request(jobA, svcA, "shared-key"))
-			startCh <- err
-		}()
-		close(releaseB)
-
-		resB := <-resolveCh
-		require.NoError(t, resB.err)
-		assert.False(t, resB.run.HoldsSlot)
-
-		errA := <-startCh
-		var opErr *domain.OperationError
-		require.ErrorAs(t, errA, &opErr)
-		assert.Equal(t, domain.IdempotencyConflict, opErr.Code)
-
-		_, err := f.store.RunByKey(f.ctx, "shared-key")
-		require.ErrorIs(t, err, storage.ErrNotFound)
-
-		replay, err := f.engine.ResolveRun(f.ctx, ResolveRunRequest{
-			RunID: unknownB.ID, ServiceID: svcB.ID, ServiceVersion: &svcB.Version.Index,
-			Actor: "op", Reason: "verified", IdempotencyKey: "shared-key",
-		})
-		require.NoError(t, err)
-		assert.Equal(t, resB.run.ID, replay.ID)
-	})
-
-	t.Run("StartRun(A, K) followed by concurrent rejected StartRun(B, K)", func(t *testing.T) {
-		f, svcA, svcB, jobA, jobB, _ := setupTwoJobs(t, false)
-		enteredA := make(chan struct{})
-		releaseA := make(chan struct{})
-
-		f.docker.EXPECT().InspectService(gomock.Any(), svcA.ID).DoAndReturn(
-			func(context.Context, string) (swarm.Service, error) {
-				close(enteredA)
-				<-releaseA
-				return svcA, nil
-			})
-		f.expectObservation(svcA, nil)
-		f.docker.EXPECT().UpdateService(gomock.Any(), svcA.ID, svcA.Version, gomock.Any()).Return(nil).Times(1)
-
-		startACh := make(chan domain.Run, 1)
-		go func() {
-			r, err := f.engine.StartRun(f.ctx, request(jobA, svcA, "shared-key"))
-			assert.NoError(t, err)
-			startACh <- r
-		}()
-
-		<-enteredA
-		staleB := request(jobB, svcB, "shared-key")
-		staleB.ServiceVersion-- // Would fail as stale_preview if it were allowed through before K settles.
-		errBCh := make(chan error, 1)
-		go func() {
-			_, err := f.engine.StartRun(f.ctx, staleB)
-			errBCh <- err
-		}()
-		close(releaseA)
-
-		runA := <-startACh
-		errB := <-errBCh
-		var opErr *domain.OperationError
-		require.ErrorAs(t, errB, &opErr)
-		assert.Equal(t, domain.IdempotencyConflict, opErr.Code)
-
-		replay, err := f.engine.StartRun(f.ctx, request(jobA, svcA, "shared-key"))
-		require.NoError(t, err)
-		assert.Equal(t, runA.ID, replay.ID)
-	})
-
-	t.Run("different keys across different jobs still run in parallel", func(t *testing.T) {
-		f, svcA, svcB, jobA, jobB, _ := setupTwoJobs(t, false)
-		enteredA := make(chan struct{})
-		releaseA := make(chan struct{})
-		dispatchedB := make(chan struct{})
-
-		f.docker.EXPECT().InspectService(gomock.Any(), svcA.ID).DoAndReturn(
-			func(context.Context, string) (swarm.Service, error) {
-				close(enteredA)
-				<-releaseA
-				return svcA, nil
-			})
-		f.expectObservation(svcA, nil)
-		f.docker.EXPECT().UpdateService(gomock.Any(), svcA.ID, svcA.Version, gomock.Any()).Return(nil)
-
-		f.docker.EXPECT().InspectService(gomock.Any(), svcB.ID).Return(svcB, nil)
-		f.expectObservation(svcB, nil)
-		f.docker.EXPECT().UpdateService(gomock.Any(), svcB.ID, svcB.Version, gomock.Any()).DoAndReturn(
-			func(context.Context, string, swarm.Version, swarm.ServiceSpec) error {
-				close(dispatchedB)
-				return nil
-			})
-
-		var wg sync.WaitGroup
-		wg.Go(func() {
-			_, err := f.engine.StartRun(f.ctx, request(jobA, svcA, "key-a"))
-			assert.NoError(t, err)
-		})
-		<-enteredA
-		wg.Go(func() {
-			_, err := f.engine.StartRun(f.ctx, request(jobB, svcB, "key-b"))
-			assert.NoError(t, err)
-		})
-		select {
-		case <-dispatchedB:
-		case <-time.After(5 * time.Second):
-			close(releaseA)
-			t.Fatal("job B with distinct key was blocked by job A")
-		}
-		close(releaseA)
-		wg.Wait()
-	})
 }
