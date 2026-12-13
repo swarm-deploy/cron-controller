@@ -21,11 +21,13 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	CronControllerService_ListJobs_FullMethodName         = "/swarm_deploy.croncontroller.v1.CronControllerService/ListJobs"
 	CronControllerService_ListRuns_FullMethodName         = "/swarm_deploy.croncontroller.v1.CronControllerService/ListRuns"
+	CronControllerService_ListServiceRuns_FullMethodName  = "/swarm_deploy.croncontroller.v1.CronControllerService/ListServiceRuns"
 	CronControllerService_GetRun_FullMethodName           = "/swarm_deploy.croncontroller.v1.CronControllerService/GetRun"
 	CronControllerService_ListRunArtifacts_FullMethodName = "/swarm_deploy.croncontroller.v1.CronControllerService/ListRunArtifacts"
 	CronControllerService_GetTaskLogs_FullMethodName      = "/swarm_deploy.croncontroller.v1.CronControllerService/GetTaskLogs"
 	CronControllerService_GetLaunchPreview_FullMethodName = "/swarm_deploy.croncontroller.v1.CronControllerService/GetLaunchPreview"
 	CronControllerService_StartRun_FullMethodName         = "/swarm_deploy.croncontroller.v1.CronControllerService/StartRun"
+	CronControllerService_StartServiceRun_FullMethodName  = "/swarm_deploy.croncontroller.v1.CronControllerService/StartServiceRun"
 	CronControllerService_ResolveRun_FullMethodName       = "/swarm_deploy.croncontroller.v1.CronControllerService/ResolveRun"
 )
 
@@ -37,6 +39,8 @@ type CronControllerServiceClient interface {
 	ListJobs(ctx context.Context, in *ListJobsRequest, opts ...grpc.CallOption) (*ListJobsResponse, error)
 	// ListRuns searches run history with query-bound pagination.
 	ListRuns(ctx context.Context, in *ListRunsRequest, opts ...grpc.CallOption) (*ListRunsResponse, error)
+	// ListServiceRuns returns a service's history with the first artifact page per run.
+	ListServiceRuns(ctx context.Context, in *ListServiceRunsRequest, opts ...grpc.CallOption) (*ListServiceRunsResponse, error)
 	// GetRun returns one run with its tasks, rerun links, and first artifact page.
 	GetRun(ctx context.Context, in *GetRunRequest, opts ...grpc.CallOption) (*GetRunResponse, error)
 	// ListRunArtifacts searches the projections of a single run.
@@ -47,6 +51,8 @@ type CronControllerServiceClient interface {
 	GetLaunchPreview(ctx context.Context, in *GetLaunchPreviewRequest, opts ...grpc.CallOption) (*GetLaunchPreviewResponse, error)
 	// StartRun requests an idempotent launch using the previewed service revision.
 	StartRun(ctx context.Context, in *StartRunRequest, opts ...grpc.CallOption) (*StartRunResponse, error)
+	// StartServiceRun requests an idempotent manual launch by the current Swarm service ID.
+	StartServiceRun(ctx context.Context, in *StartServiceRunRequest, opts ...grpc.CallOption) (*StartServiceRunResponse, error)
 	// ResolveRun requests idempotent release of a proven idle uncertain slot.
 	ResolveRun(ctx context.Context, in *ResolveRunRequest, opts ...grpc.CallOption) (*ResolveRunResponse, error)
 }
@@ -73,6 +79,16 @@ func (c *cronControllerServiceClient) ListRuns(ctx context.Context, in *ListRuns
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListRunsResponse)
 	err := c.cc.Invoke(ctx, CronControllerService_ListRuns_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cronControllerServiceClient) ListServiceRuns(ctx context.Context, in *ListServiceRunsRequest, opts ...grpc.CallOption) (*ListServiceRunsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListServiceRunsResponse)
+	err := c.cc.Invoke(ctx, CronControllerService_ListServiceRuns_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -129,6 +145,16 @@ func (c *cronControllerServiceClient) StartRun(ctx context.Context, in *StartRun
 	return out, nil
 }
 
+func (c *cronControllerServiceClient) StartServiceRun(ctx context.Context, in *StartServiceRunRequest, opts ...grpc.CallOption) (*StartServiceRunResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartServiceRunResponse)
+	err := c.cc.Invoke(ctx, CronControllerService_StartServiceRun_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *cronControllerServiceClient) ResolveRun(ctx context.Context, in *ResolveRunRequest, opts ...grpc.CallOption) (*ResolveRunResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ResolveRunResponse)
@@ -147,6 +173,8 @@ type CronControllerServiceServer interface {
 	ListJobs(context.Context, *ListJobsRequest) (*ListJobsResponse, error)
 	// ListRuns searches run history with query-bound pagination.
 	ListRuns(context.Context, *ListRunsRequest) (*ListRunsResponse, error)
+	// ListServiceRuns returns a service's history with the first artifact page per run.
+	ListServiceRuns(context.Context, *ListServiceRunsRequest) (*ListServiceRunsResponse, error)
 	// GetRun returns one run with its tasks, rerun links, and first artifact page.
 	GetRun(context.Context, *GetRunRequest) (*GetRunResponse, error)
 	// ListRunArtifacts searches the projections of a single run.
@@ -157,6 +185,8 @@ type CronControllerServiceServer interface {
 	GetLaunchPreview(context.Context, *GetLaunchPreviewRequest) (*GetLaunchPreviewResponse, error)
 	// StartRun requests an idempotent launch using the previewed service revision.
 	StartRun(context.Context, *StartRunRequest) (*StartRunResponse, error)
+	// StartServiceRun requests an idempotent manual launch by the current Swarm service ID.
+	StartServiceRun(context.Context, *StartServiceRunRequest) (*StartServiceRunResponse, error)
 	// ResolveRun requests idempotent release of a proven idle uncertain slot.
 	ResolveRun(context.Context, *ResolveRunRequest) (*ResolveRunResponse, error)
 	mustEmbedUnimplementedCronControllerServiceServer()
@@ -175,6 +205,9 @@ func (UnimplementedCronControllerServiceServer) ListJobs(context.Context, *ListJ
 func (UnimplementedCronControllerServiceServer) ListRuns(context.Context, *ListRunsRequest) (*ListRunsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListRuns not implemented")
 }
+func (UnimplementedCronControllerServiceServer) ListServiceRuns(context.Context, *ListServiceRunsRequest) (*ListServiceRunsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListServiceRuns not implemented")
+}
 func (UnimplementedCronControllerServiceServer) GetRun(context.Context, *GetRunRequest) (*GetRunResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetRun not implemented")
 }
@@ -189,6 +222,9 @@ func (UnimplementedCronControllerServiceServer) GetLaunchPreview(context.Context
 }
 func (UnimplementedCronControllerServiceServer) StartRun(context.Context, *StartRunRequest) (*StartRunResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method StartRun not implemented")
+}
+func (UnimplementedCronControllerServiceServer) StartServiceRun(context.Context, *StartServiceRunRequest) (*StartServiceRunResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method StartServiceRun not implemented")
 }
 func (UnimplementedCronControllerServiceServer) ResolveRun(context.Context, *ResolveRunRequest) (*ResolveRunResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ResolveRun not implemented")
@@ -246,6 +282,24 @@ func _CronControllerService_ListRuns_Handler(srv interface{}, ctx context.Contex
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CronControllerServiceServer).ListRuns(ctx, req.(*ListRunsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CronControllerService_ListServiceRuns_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListServiceRunsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CronControllerServiceServer).ListServiceRuns(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CronControllerService_ListServiceRuns_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CronControllerServiceServer).ListServiceRuns(ctx, req.(*ListServiceRunsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -340,6 +394,24 @@ func _CronControllerService_StartRun_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _CronControllerService_StartServiceRun_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartServiceRunRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CronControllerServiceServer).StartServiceRun(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CronControllerService_StartServiceRun_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CronControllerServiceServer).StartServiceRun(ctx, req.(*StartServiceRunRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _CronControllerService_ResolveRun_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ResolveRunRequest)
 	if err := dec(in); err != nil {
@@ -374,6 +446,10 @@ var CronControllerService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _CronControllerService_ListRuns_Handler,
 		},
 		{
+			MethodName: "ListServiceRuns",
+			Handler:    _CronControllerService_ListServiceRuns_Handler,
+		},
+		{
 			MethodName: "GetRun",
 			Handler:    _CronControllerService_GetRun_Handler,
 		},
@@ -392,6 +468,10 @@ var CronControllerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "StartRun",
 			Handler:    _CronControllerService_StartRun_Handler,
+		},
+		{
+			MethodName: "StartServiceRun",
+			Handler:    _CronControllerService_StartServiceRun_Handler,
 		},
 		{
 			MethodName: "ResolveRun",

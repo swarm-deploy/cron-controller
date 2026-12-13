@@ -71,6 +71,25 @@ func (s *Server) StartRun(ctx context.Context, req *pb.StartRunRequest) (*pb.Sta
 	return &pb.StartRunResponse{Run: message}, nil
 }
 
+// StartServiceRun submits a manual launch for the selected Swarm service.
+func (s *Server) StartServiceRun(
+	ctx context.Context, req *pb.StartServiceRunRequest,
+) (*pb.StartServiceRunResponse, error) {
+	if !present(req.GetServiceId(), req.GetIdempotencyKey()) {
+		return nil, status.Error(codes.InvalidArgument, "service_id and idempotency_key are required")
+	}
+	run, err := s.engine.StartServiceRun(ctx, engine.StartServiceRunRequest{
+		ServiceID: req.GetServiceId(), Actor: req.GetActor(), IdempotencyKey: req.GetIdempotencyKey(),
+	})
+	if err != nil {
+		return nil, operatorError(err)
+	}
+	if rejection := launchRejection(run); rejection != nil {
+		return nil, operatorError(rejection)
+	}
+	return &pb.StartServiceRunResponse{RunId: run.ID}, nil
+}
+
 func launchRejection(run domain.Run) error {
 	if run.Status != domain.Failed || run.Stage != domain.Prepare || run.Reason == nil {
 		return nil

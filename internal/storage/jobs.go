@@ -45,6 +45,14 @@ func (s *Store) Job(ctx context.Context, id string) (domain.Job, error) {
 	return job, err
 }
 
+// JobIDByServiceID retrieves the job ID bound to the exact Swarm service incarnation.
+func (s *Store) JobIDByServiceID(ctx context.Context, serviceID string) (string, error) {
+	var jobID string
+	ds := dialect.From(jobsTable).Select("job_id").Where(goqu.C("current_service_id").Eq(serviceID))
+	err := s.one(ctx, &jobID, ds)
+	return jobID, err
+}
+
 // Jobs lists all tracked jobs, including removed and invalid services.
 func (s *Store) Jobs(ctx context.Context) ([]domain.Job, error) {
 	var jobs []domain.Job
