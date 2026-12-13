@@ -2,26 +2,26 @@ package engine
 
 import "sync"
 
-type jobLockEntry struct {
+type keyLockEntry struct {
 	mu   sync.Mutex
 	refs int
 }
 
-type jobLocker struct {
+type keyLocker struct {
 	mu      sync.Mutex
-	entries map[string]*jobLockEntry
+	entries map[string]*keyLockEntry
 }
 
-func newJobLocker() *jobLocker {
-	return &jobLocker{entries: make(map[string]*jobLockEntry)}
+func newKeyLocker() *keyLocker {
+	return &keyLocker{entries: make(map[string]*keyLockEntry)}
 }
 
-func (l *jobLocker) lock(jobID string) func() {
+func (l *keyLocker) lock(key string) func() {
 	l.mu.Lock()
-	entry := l.entries[jobID]
+	entry := l.entries[key]
 	if entry == nil {
-		entry = &jobLockEntry{}
-		l.entries[jobID] = entry
+		entry = &keyLockEntry{}
+		l.entries[key] = entry
 	}
 	entry.refs++
 	l.mu.Unlock()
@@ -31,8 +31,8 @@ func (l *jobLocker) lock(jobID string) func() {
 		entry.mu.Unlock()
 		l.mu.Lock()
 		entry.refs--
-		if entry.refs == 0 && l.entries[jobID] == entry {
-			delete(l.entries, jobID)
+		if entry.refs == 0 && l.entries[key] == entry {
+			delete(l.entries, key)
 		}
 		l.mu.Unlock()
 	}

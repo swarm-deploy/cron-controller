@@ -45,22 +45,18 @@ func (e *Engine) ResolveRun(ctx context.Context, req ResolveRunRequest) (domain.
 	if err != nil {
 		return domain.Run{}, err
 	}
+	unlockKey := e.keyLocks.lock(req.IdempotencyKey)
+	defer unlockKey()
 	replay, found, err := e.replay(ctx, req.IdempotencyKey, digest, resolveAccepted, resolveRejected)
 	if found || err != nil {
 		return replay, err
 	}
 	run, lookupErr := e.store.Run(ctx, req.RunID)
-	lockKey := "__missing:" + req.IdempotencyKey
 	if lookupErr == nil {
-		lockKey = run.JobID
+		unlockJob := e.jobLocks.lock(run.JobID)
+		defer unlockJob()
 	} else if !isMissing(lookupErr) {
 		return domain.Run{}, lookupErr
-	}
-	unlock := e.jobLocks.lock(lockKey)
-	defer unlock()
-	replay, found, err = e.replay(ctx, req.IdempotencyKey, digest, resolveAccepted, resolveRejected)
-	if found || err != nil {
-		return replay, err
 	}
 	return e.resolve(ctx, req, digest)
 }

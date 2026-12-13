@@ -44,8 +44,10 @@ func (e *Engine) StartRun(ctx context.Context, req StartRunRequest) (domain.Run,
 	if err != nil {
 		return domain.Run{}, err
 	}
-	unlock := e.jobLocks.lock(req.JobID)
-	defer unlock()
+	unlockKey := e.keyLocks.lock(req.IdempotencyKey)
+	defer unlockKey()
+	unlockJob := e.jobLocks.lock(req.JobID)
+	defer unlockJob()
 	replay, found, err := e.replay(ctx, req.IdempotencyKey, fingerprint, startAccepted, startRejected)
 	if found || err != nil {
 		return replay, err
@@ -149,7 +151,15 @@ func (e *Engine) saveStartReceipt(ctx context.Context, run domain.Run) error {
 	if run.IdempotencyKey == nil {
 		return nil
 	}
-	_, err := e.store.AuditByKey(ctx, *run.IdempotencyKey)
+	existing, err := e.store.AuditByKey(ctx, *run.IdempotencyKey)
+	if err == nil {
+		if existing.Type == startAccepted &&
+			value(existing.RequestFingerprint) == value(run.RequestFingerprint) &&
+			value(existing.ResultID) == run.ID {
+			return nil
+		}
+		return operation(domain.ErrConflict, domain.IdempotencyConflict)
+	}
 	if !isMissing(err) {
 		return err
 	}

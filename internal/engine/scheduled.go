@@ -90,11 +90,6 @@ func (e *Engine) reserveScheduled(
 		}
 		run = newRun(current, value(current.CurrentServiceID), domain.Scheduler, now)
 		run.ScheduledAt = &at
-		if current.SpecError != nil {
-			e.finish(&run, domain.Finished, domain.Skipped, *current.SpecError)
-			noCollection(&run, *current.SpecError)
-			return e.store.InsertRun(ctx, run)
-		}
 		holder, holderErr := e.store.Holder(ctx, current.ID)
 		switch {
 		case holderErr == nil:

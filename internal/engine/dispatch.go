@@ -38,9 +38,17 @@ func (e *Engine) dispatch(
 ) (domain.Run, error) {
 	observed, previous, code := e.prepare(ctx, job, run, expectedVersion, obsFailed)
 	if code != "" {
-		e.finish(&run, domain.Prepare, domain.Failed, code)
+		status := domain.Failed
+		if run.ScheduledAt != nil && isSpecIncompatibility(code) {
+			status = domain.Skipped
+		}
+		e.finish(&run, domain.Prepare, status, code)
 		noCollection(&run, code)
-		return e.persistLaunchResult(ctx, run)
+		result, err := e.persistLaunchResult(ctx, run)
+		if err == nil && status == domain.Skipped && e.options.Metrics != nil {
+			e.options.Metrics.Skipped(string(code))
+		}
+		return result, err
 	}
 	if run.ScheduledAt != nil && e.now().Sub(run.ScheduledAt.Time) >= dueTolerance {
 		return e.expirePreparation(ctx, run)
@@ -90,6 +98,16 @@ func (e *Engine) prepare(
 		return observation{}, "", domain.UnsafeIdle
 	}
 	return observed, previous, ""
+}
+
+func isSpecIncompatibility(code domain.Code) bool {
+	switch code { //nolint:exhaustive // Only validator contract violations classify as spec incompatibility.
+	case domain.UnsupportedServiceMode, domain.UnsupportedReplicas, domain.RestartPolicyMustBeNone,
+		domain.AutomaticRollback, domain.InvalidSchedule, domain.ScheduleRemoved:
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *Engine) recordIntent(

@@ -57,7 +57,9 @@ type Engine struct {
 	validator validator.Validator
 	options   Options
 	startMu   sync.Mutex
-	jobLocks  *jobLocker
+	// Lock order: keyLocks before jobLocks to avoid deadlocks between cross-job operations.
+	keyLocks  *keyLocker
+	jobLocks  *keyLocker
 	ready     atomic.Bool
 	unknown   atomic.Uint64
 	clusterID string
@@ -70,7 +72,7 @@ type Engine struct {
 func New(store *storage.Store, client docker.Client, options Options) *Engine {
 	return &Engine{
 		store: store, client: client, validator: validator.New(options.Timezone),
-		options: options, jobLocks: newJobLocker(),
+		options: options, keyLocks: newKeyLocker(), jobLocks: newKeyLocker(),
 	}
 }
 
@@ -164,13 +166,13 @@ func groupPollWork(heldRuns []domain.Run, dueJobs []domain.Job) []pollWork {
 		order = append(order, jobID)
 		return entry
 	}
-	for _, run := range heldRuns {
-		entry := ensure(run.JobID)
-		entry.held = append(entry.held, run)
-	}
 	for i := range dueJobs {
 		entry := ensure(dueJobs[i].ID)
 		entry.due = &dueJobs[i]
+	}
+	for _, run := range heldRuns {
+		entry := ensure(run.JobID)
+		entry.held = append(entry.held, run)
 	}
 	items := make([]pollWork, 0, len(order))
 	for _, jobID := range order {

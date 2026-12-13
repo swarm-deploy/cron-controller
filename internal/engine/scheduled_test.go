@@ -434,8 +434,10 @@ func TestIncompatibleSpecPreservesScheduleAndSkipsDue(t *testing.T) {
 	dueOne := job.NextDueAt.Time
 	dueTwo := dueOne.Add(time.Minute)
 	f.now = dueOne
+	f.expectObservation(svc, nil)
 	require.NoError(t, f.engine.Poll(f.ctx))
 	f.now = dueTwo
+	f.expectObservation(svc, nil)
 	require.NoError(t, f.engine.Poll(f.ctx))
 
 	for _, at := range []time.Time{dueOne, dueTwo} {
@@ -502,4 +504,169 @@ func TestEngineErrorLogsIncludeCauseWithoutSecrets(t *testing.T) {
 	assert.Contains(t, logged, `"run_id":"`+run.ID+`"`)
 	assert.Contains(t, logged, "docker.internal:2376")
 	assert.NotContains(t, logged, "topsecret")
+}
+
+func TestSpecChangeBetweenDiscoveryAndDue(t *testing.T) {
+	t.Run("any to none before due dispatches live service", func(t *testing.T) {
+		f := newFixture(t)
+		svc := dailyAt0001()
+		svc.Spec.TaskTemplate.RestartPolicy.Condition = swarm.RestartPolicyConditionAny
+		job := f.start(svc)
+		assert.Equal(t, domain.RestartPolicyMustBeNone, value(job.SpecError))
+		require.NotNil(t, job.NextDueAt)
+
+		// Service is fixed to none 5s before 00:01 without waiting for next Discover.
+		svc.Spec.TaskTemplate.RestartPolicy.Condition = swarm.RestartPolicyConditionNone
+		svc.Version.Index++
+		f.now = job.NextDueAt.Time
+		f.expectObservation(svc, nil)
+		f.docker.EXPECT().UpdateService(gomock.Any(), svc.ID, svc.Version, gomock.Any()).Return(nil).Times(1)
+		require.NoError(t, f.engine.Poll(f.ctx))
+
+		launched, err := f.store.RunForDue(f.ctx, job.ID, *job.NextDueAt)
+		require.NoError(t, err)
+		assert.Equal(t, domain.Pending, launched.Status)
+		assert.True(t, launched.HoldsSlot)
+	})
+
+	for _, discoverFirst := range []bool{true, false} {
+		name := "none to any poll before discover"
+		if discoverFirst {
+			name = "none to any discover before poll"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			svc := dailyAt0001()
+			job := f.start(svc)
+			dueAt := *job.NextDueAt
+
+			svc.Spec.TaskTemplate.RestartPolicy.Condition = swarm.RestartPolicyConditionAny
+			svc.Version.Index++
+			if discoverFirst {
+				f.docker.EXPECT().ListServices(gomock.Any()).Return([]swarm.Service{svc}, nil)
+				require.NoError(t, f.engine.Discover(f.ctx))
+			}
+			f.now = dueAt.Time
+			f.expectObservation(svc, nil)
+			require.NoError(t, f.engine.Poll(f.ctx))
+
+			skipped, err := f.store.RunForDue(f.ctx, job.ID, dueAt)
+			require.NoError(t, err)
+			assert.Equal(t, domain.Skipped, skipped.Status)
+			assert.Equal(t, domain.RestartPolicyMustBeNone, value(skipped.Reason))
+			assert.False(t, skipped.HoldsSlot)
+		})
+	}
+
+	t.Run("docker read error during prepare records failed not skipped", func(t *testing.T) {
+		f := newFixture(t)
+		svc := dailyAt0001()
+		job := f.start(svc)
+		dueAt := *job.NextDueAt
+		f.now = dueAt.Time
+		f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).Return(swarm.Service{}, errors.New("daemon down"))
+		require.NoError(t, f.engine.Poll(f.ctx))
+
+		failed, err := f.store.RunForDue(f.ctx, job.ID, dueAt)
+		require.NoError(t, err)
+		assert.Equal(t, domain.Failed, failed.Status)
+		assert.Equal(t, domain.ServiceUnavailable, value(failed.Reason))
+		assert.False(t, failed.HoldsSlot)
+	})
+}
+
+func TestDueJobsPrioritizedAheadOfBackgroundReconciles(t *testing.T) {
+	const bgCount = 48
+	f := newFixture(t)
+	services, bgIDs := seedBackgroundAndDueServices(f, bgCount)
+	f.expectStartup(services...)
+	require.NoError(t, f.engine.Start(f.ctx))
+
+	jobsByName := loadJobsByName(t, f)
+	for _, svcID := range bgIDs {
+		job := jobsByName[svcID]
+		held := newRun(job, svcID, domain.Manual, f.now)
+		held.Stage = domain.Dispatched
+		require.NoError(t, f.store.InsertRun(f.ctx, held))
+	}
+	dueHeldJob := jobsByName["due-held"]
+	dueHeldRun := newRun(dueHeldJob, "due-held", domain.Manual, f.now)
+	dueHeldRun.Stage = domain.Dispatched
+	require.NoError(t, f.store.InsertRun(f.ctx, dueHeldRun))
+	dueFreeJob := jobsByName["due-free"]
+
+	bgGate := make(chan struct{})
+	dueDispatched := make(chan struct{})
+	setupPriorityMocks(f, services, bgGate, dueDispatched)
+
+	f.now = dueFreeJob.NextDueAt.Time
+	pollDone := make(chan error, 1)
+	go func() { pollDone <- f.engine.Poll(f.ctx) }()
+
+	select {
+	case <-dueDispatched:
+	case <-time.After(5 * time.Second):
+		close(bgGate)
+		t.Fatal("due job was starved by background reconciles")
+	}
+	close(bgGate)
+	require.NoError(t, <-pollDone)
+
+	freeRun, err := f.store.RunForDue(f.ctx, dueFreeJob.ID, *dueFreeJob.NextDueAt)
+	require.NoError(t, err)
+	assert.Equal(t, domain.Pending, freeRun.Status)
+	skippedRun, err := f.store.RunForDue(f.ctx, dueHeldJob.ID, *dueHeldJob.NextDueAt)
+	require.NoError(t, err)
+	assert.Equal(t, domain.Skipped, skippedRun.Status)
+	assert.Equal(t, domain.PreviousUncertain, value(skippedRun.Reason))
+}
+
+func seedBackgroundAndDueServices(f *fixture, bgCount int) ([]swarm.Service, []string) {
+	services := make([]swarm.Service, 0, bgCount+2)
+	bgIDs := make([]string, 0, bgCount)
+	for i := range bgCount {
+		svc := service(0)
+		svc.ID = "bg-" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		svc.Spec.Name = svc.ID
+		svc.Spec.Labels[validator.ScheduleLabel] = "0 12 * * *"
+		services = append(services, svc)
+		bgIDs = append(bgIDs, svc.ID)
+	}
+	dueFree := dailyAt0001()
+	dueFree.ID, dueFree.Spec.Name = "due-free", "due-free"
+	dueHeld := dailyAt0001()
+	dueHeld.ID, dueHeld.Spec.Name = "due-held", "due-held"
+	return append(services, dueFree, dueHeld), bgIDs
+}
+
+func loadJobsByName(t *testing.T, f *fixture) map[string]domain.Job {
+	t.Helper()
+	jobs, err := f.store.Jobs(f.ctx)
+	require.NoError(t, err)
+	out := make(map[string]domain.Job, len(jobs))
+	for _, job := range jobs {
+		out[job.ServiceName] = job
+	}
+	return out
+}
+
+func setupPriorityMocks(
+	f *fixture, services []swarm.Service, bgGate <-chan struct{}, dueDispatched chan<- struct{},
+) {
+	dueFree := services[len(services)-2]
+	dueHeld := services[len(services)-1]
+	f.expectObservation(dueFree, nil)
+	f.docker.EXPECT().UpdateService(gomock.Any(), dueFree.ID, dueFree.Version, gomock.Any()).DoAndReturn(
+		func(context.Context, string, swarm.Version, swarm.ServiceSpec) error {
+			close(dueDispatched)
+			return nil
+		}).Times(1)
+	f.expectObservation(dueHeld, nil)
+	for _, bg := range services[:len(services)-2] {
+		f.docker.EXPECT().InspectService(gomock.Any(), bg.ID).DoAndReturn(
+			func(context.Context, string) (swarm.Service, error) {
+				<-bgGate
+				return swarm.Service{}, context.DeadlineExceeded
+			}).Times(1)
+	}
 }
