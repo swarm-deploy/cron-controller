@@ -213,6 +213,31 @@ func (s *Store) Artifacts(
 	return page, err
 }
 
+// FirstArtifactsByRun returns a bounded first page for each of the supplied run IDs.
+func (s *Store) FirstArtifactsByRun(
+	ctx context.Context, runIDs []string, limit int,
+) (map[string][]domain.Artifact, error) {
+	pages := make(map[string][]domain.Artifact, len(runIDs))
+	if len(runIDs) == 0 {
+		return pages, nil
+	}
+	runID, observed, artifactID := goqu.C("run_id"), goqu.C("observed_at_utc"), goqu.C("artifact_id")
+	// The SQLite dialect in goqu does not expose window functions.
+	rank := goqu.L("ROW_NUMBER() OVER (PARTITION BY ? ORDER BY ?, ?)", runID, observed, artifactID).As("artifact_rank")
+	ranked := dialect.From(artifactsTable).Select(goqu.Star(), rank).Where(runID.In(runIDs))
+	ds := dialect.From(ranked.As("ranked_artifacts")).
+		Select(artifactID, runID, "task_id", observed, "stream", "dedup_key", "fields_json", "sanitized_source").
+		Where(goqu.C("artifact_rank").Lte(limit)).Order(runID.Asc(), observed.Asc(), artifactID.Asc())
+	var artifacts []domain.Artifact
+	if err := s.many(ctx, &artifacts, ds); err != nil {
+		return nil, err
+	}
+	for _, artifact := range artifacts {
+		pages[artifact.RunID] = append(pages[artifact.RunID], artifact)
+	}
+	return pages, nil
+}
+
 // ArtifactOutputFields returns the distinct indexed output field names for a run.
 func (s *Store) ArtifactOutputFields(ctx context.Context, runID string) ([]string, error) {
 	var names []string

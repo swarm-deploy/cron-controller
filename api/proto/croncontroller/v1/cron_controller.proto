@@ -11,6 +11,8 @@ service CronControllerService {
   rpc ListJobs(ListJobsRequest) returns (ListJobsResponse);
   // ListRuns searches run history with query-bound pagination.
   rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  // ListServiceRuns returns a service's history with the first artifact page per run.
+  rpc ListServiceRuns(ListServiceRunsRequest) returns (ListServiceRunsResponse);
   // GetRun returns one run with its tasks, rerun links, and first artifact page.
   rpc GetRun(GetRunRequest) returns (GetRunResponse);
   // ListRunArtifacts searches the projections of a single run.
@@ -21,6 +23,8 @@ service CronControllerService {
   rpc GetLaunchPreview(GetLaunchPreviewRequest) returns (GetLaunchPreviewResponse);
   // StartRun requests an idempotent launch using the previewed service revision.
   rpc StartRun(StartRunRequest) returns (StartRunResponse);
+  // StartServiceRun requests an idempotent manual launch by the current Swarm service ID.
+  rpc StartServiceRun(StartServiceRunRequest) returns (StartServiceRunResponse);
   // ResolveRun requests idempotent release of a proven idle uncertain slot.
   rpc ResolveRun(ResolveRunRequest) returns (ResolveRunResponse);
 }
@@ -471,4 +475,47 @@ message ResolveRunRequest {
 message ResolveRunResponse {
   // Run as recorded by the resolution operation.
   Run run = 1;
+}
+
+message ListServiceRunsRequest {
+  // Required full Swarm service name, stable across service replacement.
+  string service_name = 1;
+  // Optional Swarm stack name.
+  string stack_name = 2;
+  // Query-bound position in service history.
+  string cursor = 3;
+}
+
+message ListServiceRunsResponse {
+  // Up to 20 runs in descending event time order.
+  repeated RunWithArtifacts runs = 1;
+  // Cursor for the next page of runs, if any.
+  string next_cursor = 2;
+  // Gaps in the selected service's schedule.
+  repeated ScheduleGap schedule_gaps = 3;
+  // Time of the last successful scheduler reconcile.
+  google.protobuf.Timestamp last_reconcile_at = 4;
+}
+
+message RunWithArtifacts {
+  // One run of the selected service.
+  Run run = 1;
+  // Up to five artifacts in ascending observation order.
+  repeated Artifact artifacts = 2;
+  // Cursor for ListRunArtifacts, when there are more artifacts.
+  string artifacts_next_cursor = 3;
+}
+
+message StartServiceRunRequest {
+  // Exact Swarm service ID selected for the launch.
+  string service_id = 1;
+  // Authenticated operator, when available.
+  string actor = 2;
+  // Required operation identity for idempotent replay.
+  string idempotency_key = 3;
+}
+
+message StartServiceRunResponse {
+  // Durable identifier of the accepted run.
+  string run_id = 1;
 }

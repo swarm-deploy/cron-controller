@@ -35,24 +35,61 @@ type StartRunRequest struct {
 	IdempotencyKey string `json:"idempotency_key"`
 }
 
-// StartRun admits a manual run or rerun through the same reserved dispatch path as a scheduled tick.
+// StartServiceRunRequest identifies a manual launch by the current Swarm service ID.
+type StartServiceRunRequest struct {
+	// ServiceID is the exact current Swarm service incarnation.
+	ServiceID string `json:"service_id"`
+	// Actor identifies the requester.
+	Actor string `json:"actor"`
+	// IdempotencyKey identifies this operation across retries.
+	IdempotencyKey string `json:"idempotency_key"`
+}
+
+// StartRun admits a manual run or rerun using the previewed service revision.
 func (e *Engine) StartRun(ctx context.Context, req StartRunRequest) (domain.Run, error) {
-	if !e.Ready() {
-		return domain.Run{}, domain.ErrNotReady
-	}
 	fingerprint, err := requestDigest(req.IdempotencyKey, req)
 	if err != nil {
 		return domain.Run{}, err
 	}
+	return e.startRun(ctx, req, &req.ServiceVersion, fingerprint)
+}
+
+// StartServiceRun admits a manual launch and pins the service revision observed by the controller.
+func (e *Engine) StartServiceRun(ctx context.Context, req StartServiceRunRequest) (domain.Run, error) {
+	fingerprint, err := requestDigest(req.IdempotencyKey, req)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	return e.startRun(ctx, StartRunRequest{
+		ServiceID: req.ServiceID, Actor: req.Actor, IdempotencyKey: req.IdempotencyKey,
+	}, nil, fingerprint)
+}
+
+func (e *Engine) startRun(
+	ctx context.Context, req StartRunRequest, expectedVersion *uint64, fingerprint string,
+) (domain.Run, error) {
+	if !e.Ready() {
+		return domain.Run{}, domain.ErrNotReady
+	}
 	unlockKey := e.keyLocks.lock(req.IdempotencyKey)
 	defer unlockKey()
-	unlockJob := e.jobLocks.lock(req.JobID)
-	defer unlockJob()
 	replay, found, err := e.replay(ctx, req.IdempotencyKey, fingerprint, startAccepted, startRejected)
 	if found || err != nil {
 		return replay, err
 	}
-	job, rejection, err := e.admitStart(ctx, req)
+	if expectedVersion == nil {
+		jobID, lookupErr := e.store.JobIDByServiceID(ctx, req.ServiceID)
+		if isMissing(lookupErr) {
+			return domain.Run{}, operation(domain.ErrNotFound, domain.InvalidRequest)
+		}
+		if lookupErr != nil {
+			return domain.Run{}, lookupErr
+		}
+		req.JobID = jobID
+	}
+	unlockJob := e.jobLocks.lock(req.JobID)
+	defer unlockJob()
+	job, version, rejection, err := e.admitStart(ctx, req, expectedVersion)
 	if err != nil {
 		return domain.Run{}, err
 	}
@@ -60,44 +97,48 @@ func (e *Engine) StartRun(ctx context.Context, req StartRunRequest) (domain.Run,
 	if err != nil {
 		return domain.Run{}, err
 	}
-	result, err := e.dispatch(ctx, job, run, &req.ServiceVersion, nil)
+	result, err := e.dispatch(ctx, job, run, &version, nil)
 	if err == nil {
 		e.refreshJobMetrics(ctx)
 	}
 	return result, err
 }
 
-func (e *Engine) admitStart(ctx context.Context, req StartRunRequest) (domain.Job, *domain.OperationError, error) {
+func (e *Engine) admitStart(
+	ctx context.Context, req StartRunRequest, expectedVersion *uint64,
+) (domain.Job, uint64, *domain.OperationError, error) {
 	job, err := e.store.Job(ctx, req.JobID)
 	if isMissing(err) {
-		return domain.Job{}, operation(domain.ErrNotFound, domain.InvalidRequest), nil
+		return domain.Job{}, 0, operation(domain.ErrNotFound, domain.InvalidRequest), nil
 	}
 	if err != nil {
-		return domain.Job{}, nil, err
+		return domain.Job{}, 0, nil, err
 	}
 	if !job.ServiceExists || req.ServiceID == "" || req.ServiceID != value(job.CurrentServiceID) {
-		return job, operation(domain.ErrConflict, domain.StalePreview), nil
+		return job, 0, operation(domain.ErrConflict, domain.StalePreview), nil
 	}
 	if req.RerunOf != "" {
 		compatible, lookupErr := e.compatibleRerun(ctx, req.RerunOf, job)
 		if lookupErr != nil {
-			return job, nil, lookupErr
+			return job, 0, nil, lookupErr
 		}
 		if !compatible {
-			return job, operation(domain.ErrConflict, domain.InvalidRerun), nil
+			return job, 0, operation(domain.ErrConflict, domain.InvalidRerun), nil
 		}
 	}
 	service, err := e.client.InspectService(ctx, req.ServiceID)
 	if err != nil {
-		return job, operation(domain.ErrConflict, domain.ServiceUnavailable), nil
+		return job, 0, operation(domain.ErrConflict, domain.ServiceUnavailable), nil
 	}
-	if service.ID != req.ServiceID || service.Version.Index != req.ServiceVersion || service.Spec.Name != job.ServiceName {
-		return job, operation(domain.ErrConflict, domain.StalePreview), nil
+	version := service.Version.Index
+	if service.ID != req.ServiceID || service.Spec.Name != job.ServiceName ||
+		(expectedVersion != nil && version != *expectedVersion) {
+		return job, 0, operation(domain.ErrConflict, domain.StalePreview), nil
 	}
 	if _, code := e.validator.Validate(service); code != "" {
-		return job, operation(domain.ErrUnprocessable, code), nil
+		return job, 0, operation(domain.ErrUnprocessable, code), nil
 	}
-	return job, nil, nil
+	return job, version, nil, nil
 }
 
 func (e *Engine) compatibleRerun(ctx context.Context, id string, job domain.Job) (bool, error) {
