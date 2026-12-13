@@ -15,9 +15,9 @@ func (e *Engine) LastReconcile() time.Time {
 	return time.Time{}
 }
 
-func (e *Engine) reconciled(ctx context.Context) {
+func (e *Engine) reconciled(ctx context.Context, observationFailed bool) {
 	e.refreshJobMetrics(ctx)
-	if e.observationFailed || !e.discoveryOK {
+	if observationFailed || !e.discoveryOK.Load() {
 		return
 	}
 	at := e.now()

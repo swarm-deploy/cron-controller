@@ -26,15 +26,15 @@ func (e *Engine) PreviewResolution(ctx context.Context, run domain.Run, tasks []
 	if !e.Ready() || !run.HoldsSlot || run.Status != domain.Unknown || run.ServiceVersionBefore == nil {
 		return result
 	}
-	observed, err := e.observe(ctx, run.ServiceID, true, tasks)
+	observed, safe, err := e.checkManualResolution(ctx, run, tasks)
 	if err != nil {
 		return result
 	}
 	result.ServiceRemoved = observed.deleted
-	if !observed.deleted {
+	if !observed.deleted && observed.service.ID != "" {
 		result.ServiceVersion = &observed.service.Version.Index
 	}
-	if safeResolution(run, observed, tasks) {
+	if safe {
 		result.CanResolve, result.BlockReason = true, ""
 	}
 	return result

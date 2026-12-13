@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 
+	"github.com/docker/docker/api/types/swarm"
+
 	"github.com/swarm-deploy/cron-controller/internal/domain"
 )
 
@@ -36,8 +38,6 @@ type resolutionReceipt struct {
 
 // ResolveRun releases a proven quiet uncertain slot and records the operator decision.
 func (e *Engine) ResolveRun(ctx context.Context, req ResolveRunRequest) (domain.Run, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if !e.Ready() {
 		return domain.Run{}, domain.ErrNotReady
 	}
@@ -46,6 +46,19 @@ func (e *Engine) ResolveRun(ctx context.Context, req ResolveRunRequest) (domain.
 		return domain.Run{}, err
 	}
 	replay, found, err := e.replay(ctx, req.IdempotencyKey, digest, resolveAccepted, resolveRejected)
+	if found || err != nil {
+		return replay, err
+	}
+	run, lookupErr := e.store.Run(ctx, req.RunID)
+	lockKey := "__missing:" + req.IdempotencyKey
+	if lookupErr == nil {
+		lockKey = run.JobID
+	} else if !isMissing(lookupErr) {
+		return domain.Run{}, lookupErr
+	}
+	unlock := e.jobLocks.lock(lockKey)
+	defer unlock()
+	replay, found, err = e.replay(ctx, req.IdempotencyKey, digest, resolveAccepted, resolveRejected)
 	if found || err != nil {
 		return replay, err
 	}
@@ -67,8 +80,11 @@ func (e *Engine) resolve(ctx context.Context, req ResolveRunRequest, digest stri
 	if err != nil {
 		return domain.Run{}, err
 	}
-	observed, err := e.observe(ctx, run.ServiceID, true, saved)
-	if err != nil || !safeResolution(run, observed, saved) {
+	observed, safe, err := e.checkManualResolution(ctx, run, saved)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	if !safe {
 		return e.rejectResolution(ctx, req, digest, run, operation(domain.ErrConflict, domain.UnsafeResolution))
 	}
 	if req.ServiceID != "" && !resolutionMatches(req, run, observed) {
@@ -106,6 +122,64 @@ func safeResolution(run domain.Run, observed observation, saved []domain.RunTask
 	}
 	_, idle := observed.idle()
 	return idle && observed.service.Version.Index > value(run.ServiceVersionBefore)
+}
+
+func (e *Engine) checkManualResolution(
+	ctx context.Context, run domain.Run, saved []domain.RunTask,
+) (observation, bool, error) {
+	job, err := e.store.Job(ctx, run.JobID)
+	if err != nil {
+		return observation{}, false, err
+	}
+	observed, ok := e.observeForResolution(ctx, run.ServiceID, saved)
+	if !ok || !safeManualResolution(run, observed, saved) {
+		return observed, false, nil
+	}
+	if job.CurrentServiceID != nil && *job.CurrentServiceID != run.ServiceID {
+		current, currentOK := e.observeForResolution(ctx, *job.CurrentServiceID, nil)
+		if !currentOK || !safeCurrentBinding(current, *job.CurrentServiceID) {
+			return observed, false, nil
+		}
+	}
+	return observed, true, nil
+}
+
+func (e *Engine) observeForResolution(
+	ctx context.Context, serviceID string, saved []domain.RunTask,
+) (observation, bool) {
+	observed, err := e.observe(ctx, serviceID, true, saved)
+	return observed, err == nil
+}
+
+func safeManualResolution(run domain.Run, observed observation, saved []domain.RunTask) bool {
+	seen, ok := observed.allLiveTerminal(run.ServiceID)
+	if !ok {
+		return false
+	}
+	for _, task := range saved {
+		if _, present := seen[task.ID]; present || observed.savedTerminal(task) {
+			continue
+		}
+		if task.NodeID != "" && observed.nodes[task.NodeID].Status.State != swarm.NodeStateReady {
+			return false
+		}
+	}
+	if observed.deleted {
+		return true
+	}
+	_, idle := observed.idle()
+	return idle && observed.service.Version.Index > value(run.ServiceVersionBefore)
+}
+
+func safeCurrentBinding(observed observation, serviceID string) bool {
+	if _, ok := observed.allLiveTerminal(serviceID); !ok {
+		return false
+	}
+	if observed.deleted {
+		return true
+	}
+	_, idle := observed.idle()
+	return idle
 }
 
 func (e *Engine) rejectResolution(

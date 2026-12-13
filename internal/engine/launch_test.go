@@ -102,8 +102,9 @@ func TestStartRejectionsAndSlotConcurrency(t *testing.T) {
 		f := newFixture(t)
 		svc := service(0)
 		job := f.start(svc)
-		f.docker.EXPECT().InspectService(f.ctx, svc.ID).Return(svc, nil).Times(4)
-		f.docker.EXPECT().ListTasks(f.ctx, svc.ID).Return(nil, nil)
+		f.docker.EXPECT().InspectService(f.ctx, svc.ID).Return(svc, nil)
+		f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).Return(svc, nil).Times(3)
+		f.docker.EXPECT().ListTasks(gomock.Any(), svc.ID).Return(nil, nil)
 		f.docker.EXPECT().UpdateService(f.ctx, svc.ID, svc.Version, gomock.Any()).Return(nil)
 		type result struct {
 			run domain.Run

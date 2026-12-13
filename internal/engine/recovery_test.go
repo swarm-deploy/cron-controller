@@ -13,6 +13,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/swarm-deploy/cron-controller/internal/domain"
+	"github.com/swarm-deploy/cron-controller/internal/storage"
 )
 
 func TestTaskTerminalOutcomes(t *testing.T) {
@@ -175,9 +176,9 @@ func TestResolveRunIdempotencyAndServiceProof(t *testing.T) {
 			if tc.deleted {
 				missing := errdefs.NotFound(errors.New("service deleted"))
 				gomock.InOrder(
-					f.docker.EXPECT().InspectService(f.ctx, svc.ID).Return(swarm.Service{}, missing),
-					f.docker.EXPECT().ListTasks(f.ctx, svc.ID).Return(nil, nil),
-					f.docker.EXPECT().InspectService(f.ctx, svc.ID).Return(swarm.Service{}, missing),
+					f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).Return(swarm.Service{}, missing),
+					f.docker.EXPECT().ListTasks(gomock.Any(), svc.ID).Return(nil, nil),
+					f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).Return(swarm.Service{}, missing),
 				)
 			} else {
 				f.expectObservation(svc, nil)
@@ -315,4 +316,221 @@ func TestAmbiguousTaskIsNeverAttributed(t *testing.T) {
 			assert.Empty(t, tasks)
 		})
 	}
+}
+
+func TestResolveRunAllowsLostHistoryAfterVerification(t *testing.T) {
+	t.Run("deleted and recreated service", func(t *testing.T) {
+		f := newFixture(t)
+		svc := service(0)
+		job := f.start(svc)
+		run, updated := f.launch(job, svc, nil)
+		running := taskFor(updated, "lost-task", f.now.Add(time.Second), swarm.TaskStateRunning)
+		f.now = f.now.Add(3 * time.Second)
+		f.expectObservation(updated, []swarm.Node{readyNode("node")}, running)
+		require.NoError(t, f.engine.Poll(f.ctx))
+
+		recreated := service(0)
+		recreated.ID = "service-recreated"
+		recreated.Version.Index = 1
+		f.docker.EXPECT().ListServices(gomock.Any()).Return([]swarm.Service{recreated}, nil)
+		require.NoError(t, f.engine.Discover(f.ctx))
+
+		missing := errdefs.NotFound(errors.New("deleted"))
+		f.docker.EXPECT().InspectService(gomock.Any(), updated.ID).Return(swarm.Service{}, missing)
+		f.now = f.now.Add(time.Minute)
+		require.NoError(t, f.engine.Poll(f.ctx))
+		uncertain, err := f.store.Run(f.ctx, run.ID)
+		require.NoError(t, err)
+		assert.Equal(t, domain.Unknown, uncertain.Status)
+		assert.True(t, uncertain.HoldsSlot)
+
+		expectManualCheck := func() {
+			gomock.InOrder(
+				f.docker.EXPECT().InspectService(gomock.Any(), updated.ID).Return(swarm.Service{}, missing),
+				f.docker.EXPECT().ListTasks(gomock.Any(), updated.ID).Return(nil, nil),
+				f.docker.EXPECT().InspectNode(gomock.Any(), "node").Return(readyNode("node"), nil),
+				f.docker.EXPECT().InspectService(gomock.Any(), updated.ID).Return(swarm.Service{}, missing),
+			)
+			f.expectObservation(recreated, nil)
+		}
+		expectManualCheck()
+		tasks, err := f.store.RunTasks(f.ctx, run.ID)
+		require.NoError(t, err)
+		preview := f.engine.PreviewResolution(f.ctx, uncertain, tasks)
+		require.True(t, preview.CanResolve)
+		assert.True(t, preview.ServiceRemoved)
+
+		expectManualCheck()
+		resolved, err := f.engine.ResolveRun(f.ctx, ResolveRunRequest{
+			RunID: run.ID, ServiceID: updated.ID, ServiceRemoved: true,
+			Actor: "operator", Reason: "verified task finished", IdempotencyKey: "resolve-recreated",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, domain.Unknown, resolved.Status)
+		assert.Equal(t, domain.Resolved, value(resolved.Reason))
+		assert.False(t, resolved.HoldsSlot)
+
+		refreshed, err := f.store.Job(f.ctx, job.ID)
+		require.NoError(t, err)
+		f.now = refreshed.NextDueAt.Time
+		f.expectObservation(recreated, nil)
+		f.docker.EXPECT().UpdateService(gomock.Any(), recreated.ID, recreated.Version, gomock.Any()).Return(nil)
+		require.NoError(t, f.engine.Poll(f.ctx))
+		next, err := f.store.RunForDue(f.ctx, job.ID, *refreshed.NextDueAt)
+		require.NoError(t, err)
+		assert.Equal(t, domain.Pending, next.Status)
+	})
+
+	t.Run("parked zero-replica service with version bump", func(t *testing.T) {
+		f := newFixture(t)
+		svc := service(0)
+		job := f.start(svc)
+		run, updated := f.launch(job, svc, nil)
+		running := taskFor(updated, "parked-lost", f.now.Add(time.Second), swarm.TaskStateRunning)
+		f.now = f.now.Add(3 * time.Second)
+		f.expectObservation(updated, []swarm.Node{readyNode("node")}, running)
+		require.NoError(t, f.engine.Poll(f.ctx))
+
+		parked := updated
+		parked.Spec.Mode.Replicated.Replicas = new(uint64(0))
+		parked.Version.Index++
+		expectParked := func(node swarm.Node) {
+			gomock.InOrder(
+				f.docker.EXPECT().InspectService(gomock.Any(), parked.ID).Return(parked, nil),
+				f.docker.EXPECT().ListTasks(gomock.Any(), parked.ID).Return(nil, nil),
+				f.docker.EXPECT().InspectNode(gomock.Any(), "node").Return(node, nil),
+				f.docker.EXPECT().InspectService(gomock.Any(), parked.ID).Return(parked, nil),
+			)
+		}
+		// Auto-reconcile keeps slot locked when saved task vanished before reaching terminal state.
+		expectParked(readyNode("node"))
+		require.NoError(t, f.engine.Poll(f.ctx))
+		held, err := f.store.Run(f.ctx, run.ID)
+		require.NoError(t, err)
+		assert.Equal(t, domain.Unknown, held.Status)
+		assert.True(t, held.HoldsSlot)
+
+		// Unreachable node with possibly running container must reject manual release.
+		down := readyNode("node")
+		down.Status.State = swarm.NodeStateDown
+		expectParked(down)
+		_, err = f.engine.ResolveRun(f.ctx, ResolveRunRequest{
+			RunID: run.ID, ServiceID: parked.ID, ServiceVersion: &parked.Version.Index,
+			Actor: "operator", Reason: "check", IdempotencyKey: "resolve-down",
+		})
+		require.ErrorIs(t, err, domain.ErrConflict)
+
+		// Ready node + parked zero replicas + newer service version allows manual release.
+		expectParked(readyNode("node"))
+		resolved, err := f.engine.ResolveRun(f.ctx, ResolveRunRequest{
+			RunID: run.ID, ServiceID: parked.ID, ServiceVersion: &parked.Version.Index,
+			Actor: "operator", Reason: "verified parked", IdempotencyKey: "resolve-parked",
+		})
+		require.NoError(t, err)
+		assert.False(t, resolved.HoldsSlot)
+	})
+}
+
+func TestPreviousGenerationExitedTaskOnUnreachableNodeDoesNotBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		edit  func(*swarm.Task)
+		allow bool
+	}{
+		{"previous complete on down node", nil, true},
+		{"previous shutdown on down node", func(task *swarm.Task) {
+			task.DesiredState = swarm.TaskStateShutdown
+			task.Status.State = swarm.TaskStateShutdown
+		}, false},
+		{"previous complete with nonzero exit on down node", func(task *swarm.Task) {
+			task.Status.ContainerStatus = &swarm.ContainerStatus{ContainerID: "c1", ExitCode: 1}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			svc := service(0)
+			job := f.start(svc)
+			run, updated := f.launch(job, svc, nil)
+			oldTask := taskFor(svc, "old-gen", f.now.Add(-time.Hour), swarm.TaskStateComplete)
+			oldTask.NodeID = "down-node"
+			if tc.edit != nil {
+				tc.edit(&oldTask)
+			}
+			currTask := taskFor(updated, "curr-gen", f.now.Add(time.Second), swarm.TaskStateComplete)
+			currTask.NodeID = "ready-node"
+			down := readyNode("down-node")
+			down.Status.State = swarm.NodeStateDown
+			f.now = f.now.Add(3 * time.Second)
+			f.expectObservation(updated, []swarm.Node{down, readyNode("ready-node")}, oldTask, currTask)
+			require.NoError(t, f.engine.Poll(f.ctx))
+
+			saved, err := f.store.Run(f.ctx, run.ID)
+			require.NoError(t, err)
+			if tc.allow {
+				assert.Equal(t, domain.Succeeded, saved.Status)
+				assert.False(t, saved.HoldsSlot)
+				assert.Equal(t, f.now, f.engine.LastReconcile())
+			} else {
+				assert.Equal(t, domain.Unknown, saved.Status)
+				assert.True(t, saved.HoldsSlot)
+			}
+
+			// Verify identical safety checks during launch preparation.
+			prepSvc := service(1)
+			prepSvc.Spec.TaskTemplate.ForceUpdate++
+			prepJob := newFixture(t)
+			started := prepJob.start(prepSvc)
+			prepJob.docker.EXPECT().InspectService(prepJob.ctx, prepSvc.ID).Return(prepSvc, nil)
+			prepCurr := taskFor(prepSvc, "prep-curr", prepJob.now.Add(-time.Minute), swarm.TaskStateComplete)
+			prepCurr.NodeID = "ready-node"
+			prepJob.expectObservation(prepSvc, []swarm.Node{down, readyNode("ready-node")}, oldTask, prepCurr)
+			if tc.allow {
+				prepJob.docker.EXPECT().UpdateService(prepJob.ctx, prepSvc.ID, prepSvc.Version, gomock.Any()).Return(nil)
+			}
+			prepared, err := prepJob.engine.StartRun(prepJob.ctx, request(started, prepSvc, "prep"))
+			require.NoError(t, err)
+			if tc.allow {
+				assert.Equal(t, domain.Pending, prepared.Status)
+			} else {
+				assert.Equal(t, domain.Failed, prepared.Status)
+				assert.Equal(t, domain.UnsafeIdle, value(prepared.Reason))
+			}
+		})
+	}
+}
+
+func TestClockSkewTaskCorrelation(t *testing.T) {
+	f := newFixture(t)
+	svc := service(0)
+	job := f.start(svc)
+	run, updated := f.launch(job, svc, nil)
+	intentEvent, err := f.store.RunAudit(f.ctx, run.ID, dispatchEvent)
+	require.NoError(t, err)
+
+	// 100ms clock skew before dispatch_intent still correlates safely.
+	skewed := taskFor(updated, "skewed", intentEvent.CreatedAt.Add(-100*time.Millisecond), swarm.TaskStateComplete)
+	f.expectObservation(updated, []swarm.Node{readyNode("node")}, skewed)
+	require.NoError(t, f.engine.Poll(f.ctx))
+	saved, err := f.store.Run(f.ctx, run.ID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.Succeeded, saved.Status)
+	tasks, err := f.store.RunTasks(f.ctx, run.ID)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	assert.Equal(t, "skewed", tasks[0].ID)
+
+	// Task created 1s before dispatch_intent (outside tolerance) must remain unattributed.
+	f2 := newFixture(t)
+	job2 := f2.start(svc)
+	run2, updated2 := f2.launch(job2, svc, nil)
+	old := taskFor(updated2, "too-old", run2.CreatedAt.Add(-time.Second), swarm.TaskStateComplete)
+	f2.expectObservation(updated2, []swarm.Node{readyNode("node")}, old)
+	require.NoError(t, f2.engine.Poll(f2.ctx))
+	still, err := f2.store.Run(f2.ctx, run2.ID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.Unknown, still.Status)
+	empty, err := f2.store.RunTasks(f2.ctx, run2.ID)
+	require.NoError(t, err)
+	assert.Empty(t, empty)
+	_ = storage.ErrNotFound
 }

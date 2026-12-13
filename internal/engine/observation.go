@@ -29,6 +29,8 @@ type observation struct {
 func (e *Engine) observe(
 	ctx context.Context, id string, allowDeleted bool, saved []domain.RunTask,
 ) (observation, error) {
+	ctx, cancel := context.WithTimeout(ctx, e.observeTimeout())
+	defer cancel()
 	before, err := e.client.InspectService(ctx, id)
 	deleted := allowDeleted && errdefs.IsNotFound(err)
 	if err != nil && !deleted {
@@ -58,6 +60,10 @@ func (e *Engine) observeNodes(ctx context.Context, tasks []swarm.Task, saved []d
 		if _, seen := nodes[id]; id == "" || seen {
 			return
 		}
+		if ctx.Err() != nil {
+			nodes[id] = swarm.Node{}
+			return
+		}
 		node, err := e.client.InspectNode(ctx, id)
 		if err != nil || node.ID != id {
 			nodes[id] = swarm.Node{}
@@ -74,10 +80,24 @@ func (e *Engine) observeNodes(ctx context.Context, tasks []swarm.Task, saved []d
 	return nodes
 }
 
-func (o observation) failedNodeRead() bool {
-	for _, node := range o.nodes {
-		if node.ID == "" {
+func (o observation) failedNodeRead(saved []domain.RunTask) bool {
+	for _, task := range o.tasks {
+		if task.NodeID != "" && o.nodes[task.NodeID].ID == "" && !o.isConfirmedPreviousGeneration(task) {
 			return true
+		}
+	}
+	for _, task := range saved {
+		if task.NodeID != "" && o.nodes[task.NodeID].ID == "" && !o.hasConfirmedPreviousLiveTask(task.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o observation) hasConfirmedPreviousLiveTask(id string) bool {
+	for _, task := range o.tasks {
+		if task.ID == id {
+			return o.isConfirmedPreviousGeneration(task)
 		}
 	}
 	return false
@@ -109,18 +129,9 @@ func (o observation) idle() (string, bool) {
 }
 
 func (o observation) allTerminal(serviceID string, saved []domain.RunTask) bool {
-	if !settled(o.service.UpdateStatus) {
+	seen, ok := o.allLiveTerminal(serviceID)
+	if !ok {
 		return false
-	}
-	seen := make(map[string]struct{}, len(o.tasks))
-	for _, task := range o.tasks {
-		if task.ServiceID != serviceID || !terminalEvidence(task) || !o.reachable(task) {
-			return false
-		}
-		if _, duplicate := seen[task.ID]; duplicate {
-			return false
-		}
-		seen[task.ID] = struct{}{}
 	}
 	for _, task := range saved {
 		if _, present := seen[task.ID]; !present && !o.savedTerminal(task) {
@@ -128,6 +139,53 @@ func (o observation) allTerminal(serviceID string, saved []domain.RunTask) bool 
 		}
 	}
 	return true
+}
+
+func (o observation) allLiveTerminal(serviceID string) (map[string]struct{}, bool) {
+	if !settled(o.service.UpdateStatus) {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(o.tasks))
+	for _, task := range o.tasks {
+		if task.ServiceID != serviceID || !terminalEvidence(task) || !o.taskNodeSafe(task) {
+			return nil, false
+		}
+		if _, duplicate := seen[task.ID]; duplicate {
+			return nil, false
+		}
+		seen[task.ID] = struct{}{}
+	}
+	return seen, true
+}
+
+func (o observation) taskNodeSafe(task swarm.Task) bool {
+	return o.reachable(task) || o.isConfirmedPreviousGeneration(task)
+}
+
+func (o observation) isConfirmedPreviousGeneration(task swarm.Task) bool {
+	return !o.deleted && task.Spec.ForceUpdate < o.service.Spec.TaskTemplate.ForceUpdate &&
+		confirmedExitedEvidence(task)
+}
+
+func confirmedExitedEvidence(task swarm.Task) bool {
+	if !terminalEvidence(task) {
+		return false
+	}
+	switch task.Status.State {
+	case swarm.TaskStateComplete:
+		return task.Status.ContainerStatus == nil || task.Status.ContainerStatus.ExitCode == 0
+	case swarm.TaskStateFailed:
+		return true
+	case swarm.TaskStateRejected:
+		return task.Status.ContainerStatus == nil || task.Status.ContainerStatus.ContainerID == ""
+	case swarm.TaskStateNew, swarm.TaskStateAllocated, swarm.TaskStatePending,
+		swarm.TaskStateAssigned, swarm.TaskStateAccepted, swarm.TaskStatePreparing,
+		swarm.TaskStateReady, swarm.TaskStateStarting, swarm.TaskStateRunning,
+		swarm.TaskStateShutdown, swarm.TaskStateRemove, swarm.TaskStateOrphaned:
+		return false
+	default:
+		return false
+	}
 }
 
 func (o observation) reachable(task swarm.Task) bool {

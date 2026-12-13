@@ -64,7 +64,8 @@ func (c *Collector) work(ctx context.Context) {
 			c.attempt(ctx, task)
 			continue
 		case !errors.Is(err, storage.ErrNotFound) && ctx.Err() == nil:
-			c.logger.ErrorContext(ctx, "claim artifact collection failed")
+			c.logger.ErrorContext(ctx, "claim artifact collection failed",
+				"operation", "claim_collection", "error", artifacts.SafeError(err))
 		}
 		select {
 		case <-ctx.Done():
@@ -102,7 +103,9 @@ func (c *Collector) attempt(ctx context.Context, task domain.RunTask) {
 	write, stop := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 	defer stop()
 	if err := c.store.FinishCollection(write, task); err != nil {
-		c.logger.ErrorContext(ctx, "persist artifact collection outcome failed", "task_id", task.ID)
+		c.logger.ErrorContext(ctx, "persist artifact collection outcome failed",
+			"operation", "finish_collection", "run_id", task.RunID, "task_id", task.ID,
+			"error", artifacts.SafeError(err))
 	}
 }
 

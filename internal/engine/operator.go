@@ -37,8 +37,6 @@ type StartRunRequest struct {
 
 // StartRun admits a manual run or rerun through the same reserved dispatch path as a scheduled tick.
 func (e *Engine) StartRun(ctx context.Context, req StartRunRequest) (domain.Run, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if !e.Ready() {
 		return domain.Run{}, domain.ErrNotReady
 	}
@@ -46,6 +44,8 @@ func (e *Engine) StartRun(ctx context.Context, req StartRunRequest) (domain.Run,
 	if err != nil {
 		return domain.Run{}, err
 	}
+	unlock := e.jobLocks.lock(req.JobID)
+	defer unlock()
 	replay, found, err := e.replay(ctx, req.IdempotencyKey, fingerprint, startAccepted, startRejected)
 	if found || err != nil {
 		return replay, err
@@ -58,7 +58,7 @@ func (e *Engine) StartRun(ctx context.Context, req StartRunRequest) (domain.Run,
 	if err != nil {
 		return domain.Run{}, err
 	}
-	result, err := e.dispatch(ctx, job, run, &req.ServiceVersion)
+	result, err := e.dispatch(ctx, job, run, &req.ServiceVersion, nil)
 	if err == nil {
 		e.refreshJobMetrics(ctx)
 	}

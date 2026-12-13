@@ -95,6 +95,14 @@ type Run struct {
 	UpdatedAt Timestamp `db:"updated_at_utc" json:"updated_at_utc"`
 }
 
+// EventAt returns the run's scheduled occurrence time when present, otherwise its creation time.
+func (r Run) EventAt() Timestamp {
+	if r.ScheduledAt != nil {
+		return *r.ScheduledAt
+	}
+	return r.CreatedAt
+}
+
 // RunTask stores the safe observations of one confirmed Swarm task.
 type RunTask struct {
 	// ID is the swarm task identifier.

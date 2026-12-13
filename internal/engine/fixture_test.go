@@ -75,13 +75,13 @@ func (f *fixture) start(services ...swarm.Service) domain.Job {
 func (f *fixture) expectObservation(svc swarm.Service, nodes []swarm.Node, tasks ...swarm.Task) {
 	f.t.Helper()
 	calls := []any{
-		f.docker.EXPECT().InspectService(f.ctx, svc.ID).Return(svc, nil),
-		f.docker.EXPECT().ListTasks(f.ctx, svc.ID).Return(tasks, nil),
+		f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).Return(svc, nil),
+		f.docker.EXPECT().ListTasks(gomock.Any(), svc.ID).Return(tasks, nil),
 	}
 	for _, node := range nodes {
-		calls = append(calls, f.docker.EXPECT().InspectNode(f.ctx, node.ID).Return(node, nil))
+		calls = append(calls, f.docker.EXPECT().InspectNode(gomock.Any(), node.ID).Return(node, nil))
 	}
-	calls = append(calls, f.docker.EXPECT().InspectService(f.ctx, svc.ID).Return(svc, nil))
+	calls = append(calls, f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).Return(svc, nil))
 	gomock.InOrder(calls...)
 }
 

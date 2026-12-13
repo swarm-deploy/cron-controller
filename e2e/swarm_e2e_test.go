@@ -130,13 +130,18 @@ func testInvalidServiceSpecs(t *testing.T) {
 		service := services[i]
 		job := c.job(service.ID)
 		require.Equal(t, string(tc.want), job.GetSpecError(), tc.name)
-		require.Nil(t, job.GetNextDueAt(), tc.name)
+		require.NotNil(t, job.GetNextDueAt(), tc.name)
 		_, err := c.rpc.StartRun(f.ctx, c.startRequest(job, tc.name))
 		requireRPCError(t, err, codes.FailedPrecondition, tc.want, "")
+		at := time.Now().UTC()
+		c.setDue(job.GetJobId(), at)
 		c.poll()
 		require.Equal(t, service.Version, f.inspect(service.ID).Version, tc.name)
 		require.Empty(t, f.tasks(service.ID), tc.name)
-		require.Empty(t, c.listRuns(&pb.ListRunsRequest{JobId: job.GetJobId()}), tc.name)
+		skipped := c.dueRun(job.GetJobId(), at)
+		require.Equal(t, domain.Skipped, skipped.Status, tc.name)
+		require.NotNil(t, skipped.Reason, tc.name)
+		require.Equal(t, tc.want, *skipped.Reason, tc.name)
 	}
 }
 

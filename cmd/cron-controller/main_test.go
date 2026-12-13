@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/swarm-deploy/cron-controller/internal/artifacts"
 	"github.com/swarm-deploy/cron-controller/internal/config"
 	"github.com/swarm-deploy/cron-controller/internal/health"
 	"github.com/swarm-deploy/cron-controller/internal/metrics"
@@ -64,4 +65,11 @@ func TestHealthReportsFailures(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, response.Code)
 	assert.Contains(t, response.Body.String(), `"docker_reachable":false`)
 	assert.Contains(t, response.Body.String(), `"sqlite_writable":true`)
+}
+
+func TestSafeErrorRedactsSecrets(t *testing.T) {
+	assert.Equal(t, "dial tcp https://docker.internal:2376 failed",
+		artifacts.SafeError(errors.New("dial tcp https://admin:secret@docker.internal:2376\nfailed")))
+	assert.Equal(t, "[redacted]",
+		artifacts.SafeError(errors.New("Authorization: Bearer super-secret-token")))
 }

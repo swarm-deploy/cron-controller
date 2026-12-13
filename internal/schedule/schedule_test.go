@@ -107,3 +107,13 @@ func TestDowntimeGap(t *testing.T) {
 		})
 	}
 }
+
+func TestImpossibleAndLeapDaySchedules(t *testing.T) {
+	for _, expr := range []string{"0 0 31 2 *", "0 0 30 2 *", "0 0 31 4 *"} {
+		_, err := Parse(expr, "UTC")
+		require.ErrorIs(t, err, ErrInvalidSchedule, expr)
+	}
+	leap, err := Parse("0 0 29 2 *", "UTC")
+	require.NoError(t, err)
+	assert.Equal(t, instant(t, "2028-02-29T00:00:00Z"), leap.Next(instant(t, "2026-01-01T00:00:00Z")))
+}

@@ -70,6 +70,11 @@ func Parse(expression, controllerZone string) (Schedule, error) {
 	if err != nil {
 		return Schedule{}, &InvalidScheduleError{cause: fmt.Errorf("parse cron fields: %w", err)}
 	}
+	const leapYear = 2024
+	probe := time.Date(leapYear, time.January, 1, 0, 0, 0, 0, location)
+	if spec.Next(probe).IsZero() {
+		return Schedule{}, &InvalidScheduleError{cause: errors.New("schedule has no matching calendar date")}
+	}
 	return Schedule{spec: spec, zone: location.String()}, nil
 }
 

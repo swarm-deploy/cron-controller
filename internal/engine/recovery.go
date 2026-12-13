@@ -2,29 +2,27 @@ package engine
 
 import (
 	"context"
-	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/docker/docker/api/types/swarm"
 
+	"github.com/swarm-deploy/cron-controller/internal/artifacts"
 	"github.com/swarm-deploy/cron-controller/internal/domain"
 )
 
-func (e *Engine) reconcile(ctx context.Context) error {
+const clockSkewTolerance = 500 * time.Millisecond
+
+func (e *Engine) reconcile(ctx context.Context, obsFailed *atomic.Bool) error {
 	runs, listErr := e.store.HeldRuns(ctx)
 	if listErr != nil {
 		return listErr
 	}
-	for _, run := range runs {
-		if err := e.reconcileRun(ctx, run); err != nil {
-			return fmt.Errorf("reconcile held run: %w", err)
-		}
-	}
-	return nil
+	return e.runPollItems(ctx, groupPollWork(runs, nil), false, obsFailed)
 }
 
-func (e *Engine) reconcileRun(ctx context.Context, run domain.Run) error {
+func (e *Engine) reconcileRun(ctx context.Context, run domain.Run, obsFailed *atomic.Bool) error {
 	if run.Stage == domain.Preparing {
 		e.finish(&run, domain.Prepare, domain.Failed, domain.InterruptedBeforeWrite)
 		noCollection(&run, domain.InterruptedBeforeWrite)
@@ -38,7 +36,10 @@ func (e *Engine) reconcileRun(ctx context.Context, run domain.Run) error {
 	}
 	observed, err := e.observe(ctx, run.ServiceID, false, saved)
 	if err != nil {
-		e.observationFailed = true
+		obsFailed.Store(true)
+		e.options.Logger.ErrorContext(ctx, "run observation failed",
+			"operation", "reconcile_run", "job_id", run.JobID, "run_id", run.ID,
+			"service_id", run.ServiceID, "error", artifacts.SafeError(err))
 		e.markUncertain(&run)
 		return e.persistObservation(ctx, run, previous, nil)
 	}
@@ -50,7 +51,9 @@ func (e *Engine) reconcileRun(ctx context.Context, run domain.Run) error {
 	if err != nil {
 		return err
 	}
-	e.observationFailed = e.observationFailed || observed.failedNodeRead()
+	if observed.failedNodeRead(saved) {
+		obsFailed.Store(true)
+	}
 	e.applyObservation(&run, observed, saved, confirmed, competing)
 	tasks := buildRunTasks(run.ID, observed, saved, confirmed, intent)
 	return e.persistObservation(ctx, run, previous, tasks)
@@ -96,20 +99,36 @@ func (e *Engine) matchTasks(
 			}
 			confirmed = append(confirmed, task)
 			competing = competing || unsafeTask(observed, task)
-		} else if !terminalEvidence(task) || !observed.reachable(task) ||
-			(intent.Template != "" && task.Spec.ForceUpdate == value(run.ExpectedForceUpdate) &&
-				!task.CreatedAt.Before(window) && !slices.Contains(intent.PriorTasks, task.ID)) {
-			competing = true
+			continue
 		}
+		competing = competing || nonMatchingCompetes(run, intent, window, observed, task)
 	}
 	return confirmed, competing, nil
+}
+
+func nonMatchingCompetes(
+	run domain.Run, intent dispatchIntent, window time.Time, observed observation, task swarm.Task,
+) bool {
+	expectedGen := value(run.ExpectedForceUpdate)
+	historical := observed.isConfirmedPreviousGeneration(task) &&
+		(run.ExpectedForceUpdate == nil || task.Spec.ForceUpdate < expectedGen)
+	nodeSafe := observed.reachable(task) || historical
+	if !terminalEvidence(task) || !nodeSafe {
+		return true
+	}
+	return intent.Template != "" && task.Spec.ForceUpdate == expectedGen &&
+		inDispatchWindow(window, task.CreatedAt) && !slices.Contains(intent.PriorTasks, task.ID)
+}
+
+func inDispatchWindow(window, created time.Time) bool {
+	return !created.IsZero() && !created.Before(window.Add(-clockSkewTolerance))
 }
 
 func matchesDispatch(
 	run domain.Run, intent dispatchIntent, window time.Time, task swarm.Task,
 ) (bool, error) {
 	if intent.Template == "" || run.ExpectedForceUpdate == nil || task.ID == "" ||
-		task.Slot != slotOne || task.CreatedAt.IsZero() || task.CreatedAt.Before(window) ||
+		task.Slot != slotOne || !inDispatchWindow(window, task.CreatedAt) ||
 		task.Spec.ForceUpdate != *run.ExpectedForceUpdate || task.ID == value(run.PreviousTaskID) ||
 		slices.Contains(intent.PriorTasks, task.ID) {
 		return false, nil

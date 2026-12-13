@@ -18,7 +18,7 @@ const (
 	maxArtifacts  = 1000
 	maxFields     = 16
 	maxProjection = 8 << 10
-	batchSize     = 32
+	batchSize     = 128
 )
 
 var (
@@ -30,6 +30,7 @@ var (
 type ordinalKey struct {
 	stream    string
 	timestamp string
+	rawHash   [sha256.Size]byte
 }
 
 type projector struct {
@@ -49,11 +50,6 @@ func newProjector(store *storage.Store, task domain.RunTask, rules artifacts.Rul
 
 func (p *projector) project(ctx context.Context, line streamLine) error {
 	p.lines++
-	key := ordinalKey{stream: line.stream}
-	if !line.timestamp.IsZero() {
-		key.timestamp = line.timestamp.Format(timestampLayout)
-	}
-	p.ordinals[key]++
 	fields, diagnostic := p.rules.Project(line.text)
 	if diagnostic != "" && (p.diagnostic == "" || diagnostic == "sensitive_projection") {
 		p.diagnostic = diagnostic
@@ -65,6 +61,11 @@ func (p *projector) project(ctx context.Context, line streamLine) error {
 		p.limit = "artifact_field_limit"
 		return nil
 	}
+	key := ordinalKey{stream: line.stream, rawHash: sha256.Sum256(line.raw)}
+	if !line.timestamp.IsZero() {
+		key.timestamp = line.timestamp.Format(timestampLayout)
+	}
+	p.ordinals[key]++
 	projection, err := p.makeProjection(line, key, fields)
 	if errors.Is(err, errProjection) {
 		p.limit = err.Error()
@@ -92,9 +93,8 @@ func (p *projector) makeProjection(
 	if len(body) > maxProjection {
 		return nil, errProjection
 	}
-	raw := sha256.Sum256(line.raw)
 	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%x\x00%s",
-		p.task.ID, key.stream, key.timestamp, raw, strconv.Itoa(p.ordinals[key])))
+		p.task.ID, key.stream, key.timestamp, key.rawHash, strconv.Itoa(p.ordinals[key])))
 	id := hex.EncodeToString(sum[:])
 	at := domain.At(line.timestamp)
 	if line.timestamp.IsZero() {
@@ -123,6 +123,9 @@ func (p *projector) flush(ctx context.Context) error {
 	p.batch = nil
 	full, err := p.store.SaveProjections(ctx, p.task.RunID, batch, maxArtifacts)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return errStream
+		}
 		return errSave
 	}
 	if full {

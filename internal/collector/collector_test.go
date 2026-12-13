@@ -270,3 +270,29 @@ func TestProjectionLimitsAndSensitiveDiagnostics(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, rows)
 }
+
+func TestRetryDedupIgnoresDisappearingUnrelatedLinesAndKeepsDuplicates(t *testing.T) {
+	f := newFixture(t)
+	f.putTask("dedup-task", domain.CollectionPending, false)
+
+	firstStream := append(
+		frame(1, "2026-01-01T00:00:00Z msg=irrelevant\n2026-01-01T00:00:00Z db=users\n"),
+		frame(3, "worker error")...,
+	)
+	f.docker.EXPECT().TaskLogs(gomock.Any(), "dedup-task", logOptions("all")).
+		Return(io.NopCloser(bytes.NewReader(firstStream)), nil)
+	first := f.attempt()
+	require.Equal(t, domain.CollectionPending, first.CollectionStatus)
+
+	f.now = first.NextAttemptAt.Time
+	secondStream := frame(1, "2026-01-01T00:00:00Z db=users\n2026-01-01T00:00:00Z db=users\n")
+	f.docker.EXPECT().TaskLogs(gomock.Any(), "dedup-task", logOptions("all")).
+		Return(io.NopCloser(bytes.NewReader(secondStream)), nil)
+	second := f.attempt()
+	require.Equal(t, domain.CollectionCollected, second.CollectionStatus)
+
+	// First occurrence must not be duplicated, while identical second occurrence is kept separately (total 2).
+	rows, err := f.store.Artifacts(t.Context(), "run", nil, nil, 10)
+	require.NoError(t, err)
+	assert.Len(t, rows, 2)
+}

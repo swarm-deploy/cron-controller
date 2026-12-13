@@ -90,14 +90,13 @@ func (e *Engine) reconcileJob(ctx context.Context, previous domain.Job, service 
 	}
 
 	reason := bindingChange(previous, job)
-	if reason != "" || previous.SpecError != nil || !job.ServiceExists || !job.Active {
+	if !hasValidSchedule(job) {
 		job.NextDueAt = nil
-	}
-	if job.Active && job.SpecError == nil && (job.NextDueAt == nil || reason != "") {
+	} else if reason != "" || job.NextDueAt == nil {
 		job.NextDueAt = atOrNil(parsed.Next(now))
-	}
-	if job.SpecError != nil {
-		job.NextDueAt = nil
+		if job.NextDueAt == nil {
+			job.SpecError = optional(domain.InvalidSchedule)
+		}
 	}
 
 	if previous.CurrentServiceID == nil {
@@ -107,6 +106,14 @@ func (e *Engine) reconcileJob(ctx context.Context, previous domain.Job, service 
 		return err
 	}
 	return e.auditBindingChange(ctx, previous, job, now, reason)
+}
+
+func hasValidSchedule(job domain.Job) bool {
+	return job.ServiceExists && job.Active && value(job.SpecError) != domain.InvalidSchedule
+}
+
+func unparseableSchedule(code *domain.Code) bool {
+	return value(code) == domain.InvalidSchedule
 }
 
 func bindingChange(previous, current domain.Job) domain.Code {
@@ -121,7 +128,8 @@ func bindingChange(previous, current domain.Job) domain.Code {
 	case previous.Active && !current.Active:
 		return domain.ScheduleRemoved
 	case previous.Active != current.Active || previous.ScheduleExpr != current.ScheduleExpr ||
-		previous.EffectiveTZ != current.EffectiveTZ || value(previous.SpecError) != value(current.SpecError):
+		previous.EffectiveTZ != current.EffectiveTZ ||
+		unparseableSchedule(previous.SpecError) != unparseableSchedule(current.SpecError):
 		return domain.ScheduleChanged
 	default:
 		return ""

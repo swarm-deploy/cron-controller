@@ -206,3 +206,34 @@ func testRun(job domain.Job, id string, at domain.Timestamp) domain.Run {
 		CreatedAt: at, UpdatedAt: at,
 	}
 }
+
+func TestHistoryUsesScheduledEventTimeAfterDowntime(t *testing.T) {
+	store := newTestStore(t)
+	ctx := t.Context()
+	recorded := domain.At(time.Date(2026, 5, 3, 2, 0, 0, 0, time.UTC))
+	job := testJob(t, store, recorded.Time)
+
+	for _, day := range []struct {
+		id  string
+		day int
+	}{
+		{"day-1", 1}, {"day-2", 2}, {"day-3", 3},
+	} {
+		at := domain.At(time.Date(2026, 5, day.day, 1, 0, 0, 0, time.UTC))
+		run := testRun(job, day.id, recorded)
+		run.TriggerSource, run.Status = domain.Scheduler, domain.Missed
+		run.ScheduledAt = &at
+		require.NoError(t, store.InsertRun(ctx, run))
+	}
+
+	from := domain.At(time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
+	to := domain.At(time.Date(2026, 5, 3, 0, 0, 0, 0, time.UTC))
+	window, err := store.History(ctx, HistoryFilter{JobID: job.ID, From: &from, To: &to}, nil, nil, 10)
+	require.NoError(t, err)
+	require.Len(t, window, 2)
+	assert.Equal(t, []string{"day-2", "day-1"}, []string{window[0].ID, window[1].ID})
+
+	latest, err := store.LatestRun(ctx, job.ID, false)
+	require.NoError(t, err)
+	assert.Equal(t, "day-3", latest.ID)
+}

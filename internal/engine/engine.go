@@ -13,6 +13,7 @@ import (
 	"github.com/docker/docker/api/types/swarm"
 	"github.com/google/uuid"
 
+	"github.com/swarm-deploy/cron-controller/internal/artifacts"
 	"github.com/swarm-deploy/cron-controller/internal/docker"
 	"github.com/swarm-deploy/cron-controller/internal/domain"
 	"github.com/swarm-deploy/cron-controller/internal/metrics"
@@ -21,10 +22,12 @@ import (
 )
 
 const (
-	dueTolerance      = time.Minute
-	maxMissed         = 60
-	retentionInterval = 24 * time.Hour
-	persistLimit      = 5 * time.Second
+	dueTolerance          = time.Minute
+	maxMissed             = 60
+	retentionInterval     = 24 * time.Hour
+	persistLimit          = 5 * time.Second
+	defaultObserveTimeout = 10 * time.Second
+	maxPollWorkers        = 8
 )
 
 // Options supplies scheduler policy and runtime dependencies.
@@ -37,6 +40,8 @@ type Options struct {
 	DiscoveryInterval time.Duration
 	// PollInterval sets the task reconciliation and due check interval.
 	PollInterval time.Duration
+	// ObserveTimeout bounds a single Swarm service observation.
+	ObserveTimeout time.Duration
 	// Now returns the current time.
 	Now func() time.Time
 	// Logger writes structured controller diagnostics.
@@ -51,25 +56,28 @@ type Engine struct {
 	store     *storage.Store
 	validator validator.Validator
 	options   Options
-	// Serialize observations against local mutations, including writes outside SQLite.
-	mu                sync.Mutex
-	ready             atomic.Bool
-	unknown           atomic.Uint64
-	clusterID         string
-	lastReconcile     atomic.Pointer[time.Time]
-	discoveryOK       bool
-	observationFailed bool
+	startMu   sync.Mutex
+	jobLocks  *jobLocker
+	ready     atomic.Bool
+	unknown   atomic.Uint64
+	clusterID string
+	// lastReconcile stores the latest pass completion timestamp without locking.
+	lastReconcile atomic.Pointer[time.Time]
+	discoveryOK   atomic.Bool
 }
 
 // New assembles the execution engine. The caller owns the database process lock.
 func New(store *storage.Store, client docker.Client, options Options) *Engine {
-	return &Engine{store: store, client: client, validator: validator.New(options.Timezone), options: options}
+	return &Engine{
+		store: store, client: client, validator: validator.New(options.Timezone),
+		options: options, jobLocks: newJobLocker(),
+	}
 }
 
 // Start binds the database, discovers jobs, and recovers saved state before accepting writes.
 func (e *Engine) Start(ctx context.Context) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.startMu.Lock()
+	defer e.startMu.Unlock()
 	if e.Ready() {
 		return nil
 	}
@@ -84,15 +92,15 @@ func (e *Engine) Start(ctx context.Context) error {
 	if err := e.discover(ctx); err != nil {
 		return fmt.Errorf("discover jobs at startup: %w", err)
 	}
-	e.discoveryOK = true
-	e.observationFailed = false
-	if err := e.reconcile(ctx); err != nil {
+	e.discoveryOK.Store(true)
+	var obsFailed atomic.Bool
+	if err := e.reconcile(ctx, &obsFailed); err != nil {
 		return fmt.Errorf("recover runs at startup: %w", err)
 	}
-	if err := e.processDue(ctx, false); err != nil {
+	if err := e.processDue(ctx, false, &obsFailed); err != nil {
 		return fmt.Errorf("recover schedules at startup: %w", err)
 	}
-	e.reconciled(ctx)
+	e.reconciled(ctx, obsFailed.Load())
 	e.ready.Store(true)
 	e.options.Logger.InfoContext(ctx, "controller ready")
 	return nil
@@ -106,13 +114,11 @@ func (e *Engine) UnknownCount() uint64 { return e.unknown.Load() }
 
 // Discover refreshes jobs from a complete Swarm inventory.
 func (e *Engine) Discover(ctx context.Context) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if !e.Ready() {
 		return domain.ErrNotReady
 	}
 	err := e.discover(ctx)
-	e.discoveryOK = err == nil
+	e.discoveryOK.Store(err == nil)
 	if err == nil {
 		e.refreshJobMetrics(ctx)
 	}
@@ -121,19 +127,103 @@ func (e *Engine) Discover(ctx context.Context) error {
 
 // Poll reconciles outstanding runs and processes due schedule occurrences.
 func (e *Engine) Poll(ctx context.Context) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if !e.Ready() {
 		return domain.ErrNotReady
 	}
-	e.observationFailed = false
-	if err := e.reconcile(ctx); err != nil {
-		return err
+	heldRuns, err := e.store.HeldRuns(ctx)
+	if err != nil {
+		return fmt.Errorf("list held runs: %w", err)
 	}
-	if err := e.processDue(ctx, true); err != nil {
-		return err
+	dueJobs, err := e.store.DueJobs(ctx, e.now())
+	if err != nil {
+		return fmt.Errorf("list due jobs: %w", err)
 	}
-	e.reconciled(ctx)
+	var obsFailed atomic.Bool
+	if pollErr := e.runPollItems(ctx, groupPollWork(heldRuns, dueJobs), true, &obsFailed); pollErr != nil {
+		return pollErr
+	}
+	e.reconciled(ctx, obsFailed.Load())
+	return nil
+}
+
+type pollWork struct {
+	jobID string
+	held  []domain.Run
+	due   *domain.Job
+}
+
+func groupPollWork(heldRuns []domain.Run, dueJobs []domain.Job) []pollWork {
+	byJob := make(map[string]*pollWork, len(heldRuns)+len(dueJobs))
+	order := make([]string, 0, len(heldRuns)+len(dueJobs))
+	ensure := func(jobID string) *pollWork {
+		if entry, exists := byJob[jobID]; exists {
+			return entry
+		}
+		entry := &pollWork{jobID: jobID}
+		byJob[jobID] = entry
+		order = append(order, jobID)
+		return entry
+	}
+	for _, run := range heldRuns {
+		entry := ensure(run.JobID)
+		entry.held = append(entry.held, run)
+	}
+	for i := range dueJobs {
+		entry := ensure(dueJobs[i].ID)
+		entry.due = &dueJobs[i]
+	}
+	items := make([]pollWork, 0, len(order))
+	for _, jobID := range order {
+		items = append(items, *byJob[jobID])
+	}
+	return items
+}
+
+func (e *Engine) runPollItems(ctx context.Context, items []pollWork, launch bool, obsFailed *atomic.Bool) error {
+	if len(items) == 0 {
+		return nil
+	}
+	workers := min(len(items), maxPollWorkers)
+	queue := make(chan int, len(items))
+	for i := range items {
+		queue <- i
+	}
+	close(queue)
+	errs := make([]error, len(items))
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for idx := range queue {
+				errs[idx] = e.runPollItem(ctx, items[idx], launch, obsFailed)
+			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (e *Engine) runPollItem(
+	ctx context.Context, item pollWork, launch bool, obsFailed *atomic.Bool,
+) error {
+	unlock := e.jobLocks.lock(item.jobID)
+	defer unlock()
+	for _, run := range item.held {
+		fresh, err := e.store.Run(ctx, run.ID)
+		if isMissing(err) || (err == nil && !fresh.HoldsSlot) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("reload held run %s (job %s): %w", run.ID, item.jobID, err)
+		}
+		if reconcileErr := e.reconcileRun(ctx, fresh, obsFailed); reconcileErr != nil {
+			return fmt.Errorf("reconcile held run %s (job %s): %w", run.ID, item.jobID, reconcileErr)
+		}
+	}
+	if item.due != nil {
+		if err := e.processJobDue(ctx, *item.due, launch, obsFailed); err != nil {
+			return fmt.Errorf("process due job %s: %w", item.jobID, err)
+		}
+	}
 	return nil
 }
 
@@ -158,7 +248,8 @@ func (e *Engine) Serve(ctx context.Context) error {
 			return nil
 		case <-discovery.C:
 			if err := e.Discover(ctx); err != nil {
-				e.options.Logger.ErrorContext(ctx, "service discovery failed")
+				e.options.Logger.ErrorContext(ctx, "service discovery failed",
+					"operation", "discover", "error", artifacts.SafeError(err))
 			}
 			day := e.now().Truncate(retentionInterval)
 			if day.After(lastRetentionDay) {
@@ -174,18 +265,25 @@ func (e *Engine) Serve(ctx context.Context) error {
 
 func (e *Engine) pollAndLog(ctx context.Context) {
 	if err := e.Poll(ctx); err != nil && ctx.Err() == nil {
-		e.options.Logger.ErrorContext(ctx, "run reconciliation or scheduling failed")
+		e.options.Logger.ErrorContext(ctx, "run reconciliation or scheduling failed",
+			"operation", "poll", "error", artifacts.SafeError(err))
 	}
 }
 
 func (e *Engine) cleanupAndLog(ctx context.Context) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if err := e.store.RetentionCleanup(ctx, e.cutoff(e.now())); err != nil {
-		e.options.Logger.ErrorContext(ctx, "retention cleanup failed")
+		e.options.Logger.ErrorContext(ctx, "retention cleanup failed",
+			"operation", "retention_cleanup", "error", artifacts.SafeError(err))
 		return false
 	}
 	return true
+}
+
+func (e *Engine) observeTimeout() time.Duration {
+	if e.options.ObserveTimeout > 0 {
+		return e.options.ObserveTimeout
+	}
+	return defaultObserveTimeout
 }
 
 func (e *Engine) now() time.Time { return e.options.Now().UTC() }

@@ -492,3 +492,69 @@ func assertOperationError(t *testing.T, err error, code codes.Code, reason strin
 	require.True(t, ok)
 	assert.Equal(t, reason, detail.GetReason())
 }
+
+func TestCoverageReflectsDisabledMappingInWindow(t *testing.T) {
+	f := newFixture(t)
+	client := f.client()
+	ctx := t.Context()
+
+	day1 := time.Date(2026, 5, 1, 1, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 5, 2, 1, 0, 0, 0, time.UTC)
+	f.seedRun("disabled-day1", day1, domain.Succeeded, domain.CollectionDisabled, nil)
+	f.seedRun("collected-day2", day2, domain.Succeeded, domain.CollectionCollected, nil)
+	f.seedArtifact("collected-day2", "art1", artifacts.Value{Type: artifacts.String, Text: "orders"})
+
+	resp1, err := client.ListRuns(ctx, &pb.ListRunsRequest{
+		JobId:     f.job.ID,
+		From:      timestamppb.New(time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)),
+		To:        timestamppb.New(time.Date(2026, 5, 2, 0, 0, 0, 0, time.UTC)),
+		FieldName: new("value"), FieldValue: new("users"),
+	})
+	require.NoError(t, err)
+	assert.Empty(t, resp1.GetRuns())
+	assert.Equal(t, int64(1), resp1.GetCoverage().GetUnmappedJobs())
+
+	resp2, err := client.ListRuns(ctx, &pb.ListRunsRequest{
+		JobId:     f.job.ID,
+		From:      timestamppb.New(time.Date(2026, 5, 2, 0, 0, 0, 0, time.UTC)),
+		To:        timestamppb.New(time.Date(2026, 5, 3, 0, 0, 0, 0, time.UTC)),
+		FieldName: new("value"), FieldValue: new("users"),
+	})
+	require.NoError(t, err)
+	assert.Empty(t, resp2.GetRuns())
+	assert.Zero(t, resp2.GetCoverage().GetUnmappedJobs())
+}
+
+func TestListRunsPaginatesByScheduledEventTime(t *testing.T) {
+	f := newFixture(t)
+	client := f.client()
+	ctx := t.Context()
+	recorded := domain.At(time.Date(2026, 5, 3, 2, 0, 0, 0, time.UTC))
+	for _, item := range []struct {
+		id  string
+		day int
+	}{
+		{"r1", 1}, {"r2", 2}, {"r3", 3},
+	} {
+		at := domain.At(time.Date(2026, 5, item.day, 1, 0, 0, 0, time.UTC))
+		require.NoError(t, f.store.InsertRun(ctx, domain.Run{
+			ID: item.id, JobID: f.job.ID, ServiceID: f.service.ID, Stage: domain.Finished, Status: domain.Missed,
+			CollectionStatus: domain.CollectionNotStarted, TriggerSource: domain.Scheduler,
+			ScheduledAt: &at, CreatedAt: recorded, UpdatedAt: recorded, FinishedAt: &recorded,
+		}))
+	}
+	var got []string
+	cursor := ""
+	for {
+		page, err := client.ListRuns(ctx, &pb.ListRunsRequest{JobId: f.job.ID, PageSize: 1, Cursor: cursor})
+		require.NoError(t, err)
+		for _, run := range page.GetRuns() {
+			got = append(got, run.GetRunId())
+		}
+		if page.GetNextCursor() == "" {
+			break
+		}
+		cursor = page.GetNextCursor()
+	}
+	assert.Equal(t, []string{"r3", "r2", "r1"}, got)
+}

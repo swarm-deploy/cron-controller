@@ -11,6 +11,7 @@ import (
 	"github.com/docker/docker/api/types/swarm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/swarm-deploy/cron-controller/internal/artifacts"
 	"github.com/swarm-deploy/cron-controller/internal/domain"
@@ -71,7 +72,7 @@ func TestSchedulerMetricsIgnoreFailedPassAndRepeatedUnknown(t *testing.T) {
 	run, updated := f.launch(job, svc, context.DeadlineExceeded)
 	assert.Equal(t, uint64(1), f.engine.UnknownCount())
 	f.now = f.now.Add(time.Second)
-	f.docker.EXPECT().InspectService(f.ctx, svc.ID).Return(swarm.Service{}, errors.New("offline"))
+	f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).Return(swarm.Service{}, errors.New("offline"))
 	require.NoError(t, f.engine.Poll(f.ctx))
 	assert.Equal(t, last, f.engine.LastReconcile())
 
@@ -87,7 +88,7 @@ func TestSchedulerMetricsIgnoreFailedPassAndRepeatedUnknown(t *testing.T) {
 	require.True(t, active.EverUnknown)
 
 	f.now = f.now.Add(time.Second)
-	f.docker.EXPECT().InspectService(f.ctx, svc.ID).Return(swarm.Service{}, errors.New("offline"))
+	f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).Return(swarm.Service{}, errors.New("offline"))
 	require.NoError(t, f.engine.Poll(f.ctx))
 	assert.Equal(t, uint64(1), f.engine.UnknownCount())
 	response := httptest.NewRecorder()

@@ -24,7 +24,10 @@ var (
 			`proxyAuthorization|apiKey|privateKey|accessKeyId|x-amz-security-token)$`)
 	logSecret = regexp.MustCompile(
 		`(?i)(password|passwd|secret|access[_-]?token|api[_-]?key|authorization)\s*["']?\s*[:=]`)
+	urlUserinfo = regexp.MustCompile(`([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 )
+
+const maxSafeErrorLen = 512
 
 // Sensitive reports whether text resembles a credential or a signed URL.
 func Sensitive(text string) bool {
@@ -56,4 +59,20 @@ func RedactLog(text string) string {
 		return "[redacted]"
 	}
 	return text
+}
+
+// SafeError formats an error message for structured logs without leaking embedded credentials.
+func SafeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(err.Error())
+	msg = urlUserinfo.ReplaceAllString(msg, "${1}")
+	if Sensitive(msg) || logSecret.MatchString(msg) {
+		return "[redacted]"
+	}
+	if len(msg) > maxSafeErrorLen {
+		return msg[:maxSafeErrorLen-3] + "..."
+	}
+	return msg
 }

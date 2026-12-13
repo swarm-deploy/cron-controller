@@ -43,8 +43,6 @@ type LaunchPreview struct {
 
 // GetLaunchPreview observes the live service and compares the visible fields of an optional source run.
 func (e *Engine) GetLaunchPreview(ctx context.Context, jobID, rerunOf string) (LaunchPreview, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if !e.Ready() {
 		return LaunchPreview{}, domain.ErrNotReady
 	}

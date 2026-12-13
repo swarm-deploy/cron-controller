@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/docker/docker/api/types/swarm"
 
@@ -33,9 +34,9 @@ type dispatchIntent struct {
 }
 
 func (e *Engine) dispatch(
-	ctx context.Context, job domain.Job, run domain.Run, expectedVersion *uint64,
+	ctx context.Context, job domain.Job, run domain.Run, expectedVersion *uint64, obsFailed *atomic.Bool,
 ) (domain.Run, error) {
-	observed, previous, code := e.prepare(ctx, job, run, expectedVersion)
+	observed, previous, code := e.prepare(ctx, job, run, expectedVersion, obsFailed)
 	if code != "" {
 		e.finish(&run, domain.Prepare, domain.Failed, code)
 		noCollection(&run, code)
@@ -58,17 +59,21 @@ func (e *Engine) dispatch(
 }
 
 func (e *Engine) prepare(
-	ctx context.Context, job domain.Job, run domain.Run, expectedVersion *uint64,
+	ctx context.Context, job domain.Job, run domain.Run, expectedVersion *uint64, obsFailed *atomic.Bool,
 ) (observation, string, domain.Code) {
 	observed, err := e.observe(ctx, run.ServiceID, false, nil)
 	if err != nil {
-		e.observationFailed = true
+		if obsFailed != nil {
+			obsFailed.Store(true)
+		}
 		if errors.Is(err, errUnstableService) {
 			return observation{}, "", domain.StalePreview
 		}
 		return observation{}, "", domain.ServiceUnavailable
 	}
-	e.observationFailed = e.observationFailed || observed.failedNodeRead()
+	if obsFailed != nil && observed.failedNodeRead(nil) {
+		obsFailed.Store(true)
+	}
 	service := observed.service
 	if !matchesJob(service, job) || (expectedVersion != nil && service.Version.Index != *expectedVersion) {
 		return observation{}, "", domain.StalePreview

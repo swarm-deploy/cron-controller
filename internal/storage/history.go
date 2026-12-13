@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/doug-martin/goqu/v9"
+	"github.com/doug-martin/goqu/v9/exp"
 
 	"github.com/swarm-deploy/cron-controller/internal/domain"
 )
@@ -58,22 +59,28 @@ type Coverage struct {
 
 const createdColumn = "created_at_utc"
 
+func runEventAt() exp.SQLFunctionExpression {
+	runs := goqu.T(runsTable)
+	return goqu.COALESCE(runs.Col("scheduled_at_utc"), runs.Col(createdColumn))
+}
+
 // History returns a keyset page of runs ordered newest first.
 func (s *Store) History(
 	ctx context.Context, filter HistoryFilter, field *FieldFilter, after *Position, limit int,
 ) ([]domain.Run, error) {
 	runs := goqu.T(runsTable)
+	eventAt := runEventAt()
 	ds := runScope(filter)
 	if field != nil {
 		ds = ds.Where(goqu.L("EXISTS ?", withField(field).Where(goqu.C("run_id").Eq(runs.Col("run_id")))))
 	}
 	if after != nil {
-		ds = ds.Where(goqu.Or(runs.Col(createdColumn).Lt(after.At),
-			goqu.And(runs.Col(createdColumn).Eq(after.At), runs.Col("run_id").Lt(after.ID))))
+		ds = ds.Where(goqu.Or(eventAt.Lt(after.At),
+			goqu.And(eventAt.Eq(after.At), runs.Col("run_id").Lt(after.ID))))
 	}
 	var result []domain.Run
 	// The API bounds the page length before calling the repository.
-	err := s.many(ctx, &result, ds.Order(runs.Col(createdColumn).Desc(), runs.Col("run_id").Desc()).
+	err := s.many(ctx, &result, ds.Order(eventAt.Desc(), runs.Col("run_id").Desc()).
 		Limit(uint(max(0, limit))))
 	return result, err
 }
@@ -93,18 +100,24 @@ func jobScope(filter HistoryFilter) *goqu.SelectDataset {
 }
 
 func runScope(filter HistoryFilter) *goqu.SelectDataset {
-	ds := dialect.From(runsTable).Where(goqu.C("job_id").In(jobScope(filter).Select("job_id")))
+	ds := dialect.From(runsTable).Where(goqu.T(runsTable).Col("job_id").In(jobScope(filter).Select("job_id")))
+	return applyRunFilters(ds, filter)
+}
+
+func applyRunFilters(ds *goqu.SelectDataset, filter HistoryFilter) *goqu.SelectDataset {
+	runs := goqu.T(runsTable)
 	if len(filter.Statuses) != 0 {
-		ds = ds.Where(goqu.C("status").In(filter.Statuses))
+		ds = ds.Where(runs.Col("status").In(filter.Statuses))
 	}
 	if len(filter.Sources) != 0 {
-		ds = ds.Where(goqu.C("trigger_source").In(filter.Sources))
+		ds = ds.Where(runs.Col("trigger_source").In(filter.Sources))
 	}
+	eventAt := runEventAt()
 	if filter.From != nil {
-		ds = ds.Where(goqu.C(createdColumn).Gte(*filter.From))
+		ds = ds.Where(eventAt.Gte(*filter.From))
 	}
 	if filter.To != nil {
-		ds = ds.Where(goqu.C(createdColumn).Lt(*filter.To))
+		ds = ds.Where(eventAt.Lt(*filter.To))
 	}
 	return ds
 }
@@ -129,8 +142,16 @@ func (s *Store) HistoryCoverage(ctx context.Context, filter HistoryFilter) (Cove
 	if err := s.one(ctx, &result, ds); err != nil {
 		return result, err
 	}
+	unmappedRun := applyRunFilters(
+		dialect.From(runsTable).Select(goqu.V(1)).Where(
+			goqu.T(runsTable).Col("job_id").Eq(goqu.T(jobsTable).Col("job_id")),
+			goqu.T(runsTable).Col(collectionColumn).In(domain.CollectionDisabled, domain.CollectionInvalid),
+		),
+		filter,
+	)
 	err := s.one(ctx, &result.UnmappedJobs, jobScope(filter).Select(goqu.COUNT("*")).Where(
-		goqu.Or(goqu.C("mapping_error").IsNotNull(), goqu.C("current_service_id").IsNull())))
+		goqu.Or(goqu.C("mapping_error").IsNotNull(), goqu.C("current_service_id").IsNull(),
+			goqu.L("EXISTS ?", unmappedRun))))
 	return result, err
 }
 
@@ -159,7 +180,7 @@ func (s *Store) LatestRun(ctx context.Context, jobID string, successOnly bool) (
 		ds = ds.Where(goqu.C("status").Eq(domain.Succeeded))
 	}
 	var result domain.Run
-	err := s.one(ctx, &result, ds.Order(goqu.C(createdColumn).Desc(), goqu.C("run_id").Desc()).Limit(1))
+	err := s.one(ctx, &result, ds.Order(runEventAt().Desc(), goqu.C("run_id").Desc()).Limit(1))
 	return result, err
 }
 

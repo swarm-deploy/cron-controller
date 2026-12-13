@@ -38,7 +38,7 @@ func (s *Server) ListRuns(ctx context.Context, req *pb.ListRunsRequest) (*pb.Lis
 	}
 	if len(runs) > size {
 		last := runs[size-1]
-		response.NextCursor = nextCursor(query, last.CreatedAt, last.ID)
+		response.NextCursor = nextCursor(query, last.EventAt(), last.ID)
 		runs = runs[:size]
 	}
 	response.Runs, err = runsPB(runs)

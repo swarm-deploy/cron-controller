@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/swarm-deploy/cron-controller/internal/artifacts"
 	"github.com/swarm-deploy/cron-controller/internal/collector"
 	"github.com/swarm-deploy/cron-controller/internal/config"
 	"github.com/swarm-deploy/cron-controller/internal/docker"
@@ -38,7 +39,8 @@ func run(ctx context.Context, path string) int {
 	cfg, configErr := config.Load(path)
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.Log.Level}))
 	if configErr != nil {
-		logger.ErrorContext(ctx, "configuration could not be loaded or validated")
+		logger.ErrorContext(ctx, "configuration could not be loaded or validated",
+			"operation", "load_config", "error", artifacts.SafeError(configErr))
 		return 1
 	}
 	if err := serve(ctx, cfg, logger); err != nil {
@@ -47,13 +49,17 @@ func run(ctx context.Context, path string) int {
 		case errors.Is(err, context.Canceled):
 			return 0
 		case errors.Is(err, storage.ErrLockContention):
-			logger.ErrorContext(ctx, "controller database lock is held by another instance")
+			logger.ErrorContext(ctx, "controller database lock is held by another instance",
+				"operation", "process_lock", "error", artifacts.SafeError(err))
 		case errors.Is(err, storage.ErrClusterMismatch):
-			logger.ErrorContext(ctx, "controller database belongs to another Swarm cluster")
+			logger.ErrorContext(ctx, "controller database belongs to another Swarm cluster",
+				"operation", "bind_cluster", "error", artifacts.SafeError(err))
 		case errors.As(err, &phase):
-			logger.ErrorContext(ctx, "controller stopped with an error", "phase", phase.phase)
+			logger.ErrorContext(ctx, "controller stopped with an error",
+				"operation", phase.phase, "phase", phase.phase, "error", artifacts.SafeError(phase.cause))
 		default:
-			logger.ErrorContext(ctx, "controller stopped with an error")
+			logger.ErrorContext(ctx, "controller stopped with an error",
+				"operation", "serve", "error", artifacts.SafeError(err))
 		}
 		return 1
 	}

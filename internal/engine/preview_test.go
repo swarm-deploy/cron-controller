@@ -79,9 +79,9 @@ func TestVersionChangeDuringPreparation(t *testing.T) {
 	modified.Version.Index++
 	gomock.InOrder(
 		f.docker.EXPECT().InspectService(f.ctx, svc.ID).Return(svc, nil),
-		f.docker.EXPECT().InspectService(f.ctx, svc.ID).Return(svc, nil),
-		f.docker.EXPECT().ListTasks(f.ctx, svc.ID).Return(nil, nil),
-		f.docker.EXPECT().InspectService(f.ctx, svc.ID).Return(modified, nil),
+		f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).Return(svc, nil),
+		f.docker.EXPECT().ListTasks(gomock.Any(), svc.ID).Return(nil, nil),
+		f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).Return(modified, nil),
 	)
 	run, err := f.engine.StartRun(f.ctx, request(job, svc, "changed"))
 	require.NoError(t, err)
@@ -96,8 +96,9 @@ func TestCancelledDispatchPreservesUncertainty(t *testing.T) {
 	job := f.start(svc)
 	ctx, cancel := context.WithCancel(f.ctx)
 	defer cancel()
-	f.docker.EXPECT().InspectService(ctx, svc.ID).Return(svc, nil).Times(3)
-	f.docker.EXPECT().ListTasks(ctx, svc.ID).Return(nil, nil)
+	f.docker.EXPECT().InspectService(ctx, svc.ID).Return(svc, nil)
+	f.docker.EXPECT().InspectService(gomock.Any(), svc.ID).Return(svc, nil).Times(2)
+	f.docker.EXPECT().ListTasks(gomock.Any(), svc.ID).Return(nil, nil)
 	f.docker.EXPECT().UpdateService(ctx, svc.ID, svc.Version, gomock.Any()).DoAndReturn(
 		func(context.Context, string, swarm.Version, swarm.ServiceSpec) error {
 			cancel()
