@@ -1,0 +1,33 @@
+storage:
+  path: /var/lib/cron-controller/controller.db
+  retentionDays: 90
+docker:
+  host: ""
+scheduler:
+  timezone: "UTC"
+  discoveryInterval: 30s
+  pollInterval: 2s
+healthServer:
+  address: ":8081"
+# Enable the gRPC API with mutual TLS.
+# grpc:
+#   listen: ":8443"
+#   tls:
+#     certFile: /etc/cron-controller/tls/server.pem
+#     keyFile: /etc/cron-controller/tls/server-key.pem
+#     clientCAFile: /etc/cron-controller/tls/client-ca.pem
+#     clientDNSName: swarm-deploy.example
+#
+# Allow immutable image config lookups for these registry authorities.
+# registries:
+#   - host: docker.io
+#     apiHost: registry-1.docker.io
+#     tokenHosts: [auth.docker.io]
+#   - host: registry.example:5000
+#     apiHost: registry.example:5000
+#     tokenHosts: [registry.example:5000]
+#     allowedCIDRs: [10.20.30.0/24]
+#     caFile: /etc/cron-controller/registry-ca.pem
+#     dockerConfigFile: /etc/cron-controller/registry-auth.json
+log:
+  level: info

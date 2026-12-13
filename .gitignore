@@ -1,0 +1,9 @@
+/bin/
+/cron-controller
+/coverage.out
+*.db
+*.db-*
+*.db.lock
+*.sqlite
+*.sqlite-*
+*.sqlite.lock

@@ -1,0 +1,10 @@
+groups:
+  - name: cron-controller
+    rules:
+      - alert: CronJobBlocked
+        expr: cron_jobs_blocked == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cron job {{ $labels.job_id }} is blocked ({{ $labels.reason }})"

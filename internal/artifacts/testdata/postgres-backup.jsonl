@@ -1,0 +1,3 @@
+{"level":"INFO","msg":"backup started","database":"warehouse","success":false}
+{"level":"INFO","msg":"backup finished","database":"warehouse","success":true,"bytes":300.00,"uri":"s3://backups/warehouse.sql","ignored":{"password":"private"}}
+{"level":"INFO","msg":"backup finished","database":"billing","success":true,"bytes":400,"uri":"https://storage.example/billing.sql?X-Amz-Signature=private"}

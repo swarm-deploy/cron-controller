@@ -1,0 +1,474 @@
+syntax = "proto3";
+
+package croncontroller.v1;
+
+option go_package = "github.com/swarm-deploy/cron-controller/pkg/grpc-api/croncontroller/v1;croncontrollerv1";
+
+import "google/protobuf/timestamp.proto";
+
+service CronControllerService {
+  // ListJobs returns the discovered jobs and their latest run summaries.
+  rpc ListJobs(ListJobsRequest) returns (ListJobsResponse);
+  // ListRuns searches run history with query-bound pagination.
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  // GetRun returns one run with its tasks, rerun links, and first artifact page.
+  rpc GetRun(GetRunRequest) returns (GetRunResponse);
+  // ListRunArtifacts searches the projections of a single run.
+  rpc ListRunArtifacts(ListRunArtifactsRequest) returns (ListRunArtifactsResponse);
+  // GetTaskLogs reads a bounded log tail for a task owned by the run.
+  rpc GetTaskLogs(GetTaskLogsRequest) returns (GetTaskLogsResponse);
+  // GetLaunchPreview returns the allowlisted launch inputs and decision.
+  rpc GetLaunchPreview(GetLaunchPreviewRequest) returns (GetLaunchPreviewResponse);
+  // StartRun requests an idempotent launch using the previewed service revision.
+  rpc StartRun(StartRunRequest) returns (StartRunResponse);
+  // ResolveRun requests idempotent release of a proven idle uncertain slot.
+  rpc ResolveRun(ResolveRunRequest) returns (ResolveRunResponse);
+}
+
+message ListJobsRequest {}
+
+message ListJobsResponse {
+  // Discovered jobs, including historical job identities.
+  repeated Job jobs = 1;
+  // Time of the last successful scheduler reconcile.
+  google.protobuf.Timestamp last_reconcile_at = 2;
+}
+
+message Job {
+  // Stable controller job identifier.
+  string job_id = 1;
+  // Swarm service name.
+  string service_name = 2;
+  // Swarm stack name.
+  string stack_name = 3;
+  // Last bound Swarm service identity.
+  string current_service_id = 4;
+  // Whether the service is currently present.
+  bool service_exists = 5;
+  // Whether the service has an active schedule.
+  bool active = 6;
+  // Configured schedule expression.
+  string schedule_expr = 7;
+  // Resolved schedule timezone.
+  string effective_tz = 8;
+  // Next saved occurrence.
+  google.protobuf.Timestamp next_due_at = 9;
+  // Up to three upcoming occurrences starting with the next saved occurrence.
+  repeated google.protobuf.Timestamp next_due_times = 10;
+  // Stable spec validation error.
+  string spec_error = 11;
+  // Stable artifact rule validation error.
+  string mapping_error = 12;
+  // Whether the job is currently blocked.
+  bool blocked = 13;
+  // Stable admission block reason.
+  string block_reason = 14;
+  // Run currently holding the slot, when applicable.
+  string blocking_run_id = 15;
+  // Most recently created run.
+  Run last_run = 16;
+  // Most recent successful run.
+  Run last_success_run = 17;
+  // Version seen during discovery.
+  optional uint64 observed_version = 18;
+  // Time of the last successful scheduler reconcile.
+  google.protobuf.Timestamp last_reconcile_at = 19;
+}
+
+message Run {
+  // Stable run identifier.
+  string run_id = 1;
+  // Owning job identifier.
+  string job_id = 2;
+  // Swarm service incarnation targeted by this run.
+  string service_id = 3;
+  // Allowlisted launch specification, when saved.
+  SpecSummary spec_summary = 4;
+  // Schedule expression at launch.
+  string schedule_expr = 5;
+  // Resolved timezone at launch.
+  string effective_tz = 6;
+  // Source of the launch.
+  string trigger_source = 7;
+  // Operator who requested a manual operation.
+  string actor = 8;
+  // Source run identifier for a rerun.
+  string rerun_of = 9;
+  // Durable execution stage.
+  string stage = 10;
+  // Execution outcome.
+  string status = 11;
+  // Stable execution outcome reason.
+  string reason = 12;
+  // Whether the run owns the job slot.
+  bool holds_slot = 13;
+  // Slot owner that prevented launch, when applicable.
+  string blocking_run_id = 14;
+  // Artifact collection status, independent of execution.
+  string collection_status = 15;
+  // Stable artifact collection diagnostic.
+  string collection_reason = 16;
+  // Scheduled occurrence for scheduler-triggered runs.
+  google.protobuf.Timestamp scheduled_at = 17;
+  // Time when launch was acknowledged or confirmed.
+  google.protobuf.Timestamp started_at = 18;
+  // Time when execution finished, if known.
+  google.protobuf.Timestamp finished_at = 19;
+  // Time when the run was recorded.
+  google.protobuf.Timestamp created_at = 20;
+  // Latest execution state update.
+  google.protobuf.Timestamp updated_at = 21;
+}
+
+message SpecSummary {
+  // Swarm service identity.
+  string service_id = 1;
+  // Observed optimistic service version.
+  uint64 service_version = 2;
+  // Normalized image reference.
+  string image = 3;
+  // Immutable image digest, when present.
+  string image_digest = 4;
+  // Scheduling mode.
+  string mode = 5;
+  // Desired replica count, when defined.
+  optional uint64 replicas = 6;
+  // Configured restart condition.
+  string restart_policy_condition = 7;
+  // Configured update failure action.
+  string update_failure_action = 8;
+  // Validated schedule expression.
+  string schedule = 9;
+  // Resolved timezone.
+  string effective_tz = 10;
+  // Rule source, or unknown while image rules are unresolved.
+  string rules_source = 11;
+  // Redacted output field names.
+  repeated string output_fields = 12;
+  // Number of environment entries.
+  int64 env_count = 13;
+  // Number of arguments.
+  int64 args_count = 14;
+  // Number of mounts.
+  int64 mounts_count = 15;
+  // Number of secret references.
+  int64 secrets_count = 16;
+  // Number of config references.
+  int64 configs_count = 17;
+}
+
+message ListRunsRequest {
+  // Optional stable job identifier.
+  string job_id = 1;
+  // Optional Swarm stack name.
+  string stack_name = 2;
+  // Optional Swarm service name.
+  string service_name = 3;
+  // Optional allowed execution outcomes.
+  repeated string statuses = 4;
+  // Optional allowed launch sources.
+  repeated string trigger_sources = 5;
+  // Inclusive timestamp bound.
+  google.protobuf.Timestamp from = 6;
+  // Exclusive timestamp bound.
+  google.protobuf.Timestamp to = 7;
+  // Output field name paired with field_value.
+  optional string field_name = 8;
+  // Scalar type, defaulting to string.
+  string field_type = 9;
+  // Canonical field value, including explicitly empty strings.
+  optional string field_value = 10;
+  // Maximum returned rows, default 20 and maximum 100.
+  int32 page_size = 11;
+  // Query-bound opaque page position.
+  string cursor = 12;
+}
+
+message ListRunsResponse {
+  // Matching runs in descending creation order.
+  repeated Run runs = 1;
+  // Cursor for the next page, if any.
+  string next_cursor = 2;
+  // Gaps in the selected schedules before applying the output field filter.
+  repeated ScheduleGap schedule_gaps = 3;
+  // Observation coverage before applying the output field filter.
+  Coverage coverage = 4;
+  // Time of the last successful scheduler reconcile.
+  google.protobuf.Timestamp last_reconcile_at = 5;
+}
+
+message ScheduleGap {
+  // Owning job identifier.
+  string job_id = 1;
+  // First omitted occurrence or start of discontinued scheduling.
+  google.protobuf.Timestamp from = 2;
+  // Last omitted occurrence or end of discontinued scheduling.
+  google.protobuf.Timestamp to = 3;
+  // Number of omitted occurrences, when known.
+  optional int64 count = 4;
+  // Stable gap reason.
+  string reason = 5;
+}
+
+message Coverage {
+  // Number of runs with uncertain execution or incomplete collection.
+  int64 incomplete_observations = 1;
+  // Number of selected jobs with rule or service mapping errors.
+  int64 unmapped_jobs = 2;
+  // Number of runs awaiting collection.
+  int64 pending_collections = 3;
+  // Latest timestamp among incomplete run observations and schedule gaps.
+  google.protobuf.Timestamp last_incomplete_at = 4;
+}
+
+message GetRunRequest {
+  // Stable run identifier.
+  string run_id = 1;
+}
+
+message GetRunResponse {
+  // Requested execution record.
+  Run run = 1;
+  // Tasks attributed to this run.
+  repeated RunTask tasks = 2;
+  // Runs launched from this run.
+  repeated Run reruns = 3;
+  // Original run for a rerun, if present.
+  Run original_run = 4;
+  // First page of safe artifacts.
+  repeated Artifact artifacts = 5;
+  // Cursor for the next artifact page.
+  string artifacts_next_cursor = 6;
+  // Whether live evidence allows manual slot resolution.
+  bool can_resolve = 7;
+  // Stable reason resolution is unavailable.
+  string resolve_block_reason = 8;
+  // Current service identifier or removed target for resolution.
+  string current_service_id = 9;
+  // Current observed service version when available.
+  optional uint64 current_service_version = 10;
+  // Whether the service has been removed.
+  bool service_removed = 11;
+  // Whether this run currently holds the execution slot.
+  bool slot_held = 12;
+  // Time of the last successful scheduler reconcile.
+  google.protobuf.Timestamp last_reconcile_at = 13;
+}
+
+message RunTask {
+  // Swarm task identifier.
+  string task_id = 1;
+  // Owning run identifier.
+  string run_id = 2;
+  // Swarm replica slot.
+  int64 slot = 3;
+  // Last desired task state.
+  string desired_state = 4;
+  // Last observed task state.
+  string state = 5;
+  // Assigned Swarm node.
+  string node_id = 6;
+  // Worker operating system.
+  string node_os = 7;
+  // Worker architecture.
+  string node_arch = 8;
+  // Normalized image reference.
+  string image = 9;
+  // Saved immutable image digest.
+  string image_digest = 10;
+  // Exit code, when a container was observed.
+  optional int64 exit_code = 11;
+  // Sanitized task outcome code.
+  string error_message = 12;
+  // Swarm task creation time.
+  google.protobuf.Timestamp created_at = 13;
+  // Earliest confirmed running observation.
+  google.protobuf.Timestamp started_at = 14;
+  // Confirmed task termination time.
+  google.protobuf.Timestamp finished_at = 15;
+  // Rules used for this task.
+  RulesSnapshot rules = 16;
+  // Current artifact collection status.
+  string collection_status = 17;
+  // Stable collection diagnostic.
+  string collection_reason = 18;
+  // Number of started attempts.
+  int64 collection_attempts = 19;
+  // Earliest next retry or current attempt lease expiry.
+  google.protobuf.Timestamp next_attempt_at = 20;
+  // End of this task's collection budget.
+  google.protobuf.Timestamp collection_deadline = 21;
+  // Whether the task uses a raw terminal log stream.
+  bool tty = 22;
+}
+
+message RulesSnapshot {
+  // Source of the task rules.
+  string source = 1;
+  // Redacted output field names from the resolved rules.
+  repeated string output_fields = 2;
+}
+
+message ListRunArtifactsRequest {
+  // Owning run identifier.
+  string run_id = 1;
+  // Output field name paired with field_value.
+  optional string field_name = 2;
+  // Scalar type, defaulting to string.
+  string field_type = 3;
+  // Canonical field value, including explicitly empty strings.
+  optional string field_value = 4;
+  // Maximum returned rows, default 20 and maximum 100.
+  int32 page_size = 5;
+  // Query-bound opaque page position.
+  string cursor = 6;
+}
+
+message ListRunArtifactsResponse {
+  // Matching artifacts in ascending observation order.
+  repeated Artifact artifacts = 1;
+  // Output fields known from task snapshots and collected artifacts.
+  repeated string output_fields = 2;
+  // Cursor for the next page, if any.
+  string next_cursor = 3;
+}
+
+message Artifact {
+  // Stable artifact identifier.
+  string artifact_id = 1;
+  // Owning run identifier.
+  string run_id = 2;
+  // Source Swarm task.
+  string task_id = 3;
+  // Log observation timestamp.
+  google.protobuf.Timestamp observed_at = 4;
+  // Originating Docker log stream.
+  string stream = 5;
+  // Only the projected safe fields.
+  map<string, ArtifactValue> fields = 6;
+  // Source reconstructed from the projected fields.
+  string sanitized_source = 7;
+}
+
+message ArtifactValue {
+  // Original scalar type.
+  string type = 1;
+  // Canonical scalar text.
+  string value = 2;
+}
+
+message GetTaskLogsRequest {
+  // Owning run identifier.
+  string run_id = 1;
+  // Swarm task identifier.
+  string task_id = 2;
+  // Requested tail length, default 200 and clamped to 1 through 200.
+  int32 tail = 3;
+}
+
+message GetTaskLogsResponse {
+  // Availability of logs for the task.
+  string availability = 1;
+  // Stable explanation of unavailable or truncated logs.
+  string reason = 2;
+  // Whether limits or framing errors omitted output.
+  bool truncated = 3;
+  // Decoded bounded log lines.
+  repeated LogLine lines = 4;
+}
+
+message LogLine {
+  // Docker timestamp, if present.
+  google.protobuf.Timestamp timestamp = 1;
+  // Originating Docker log stream.
+  string stream = 2;
+  // Safe log text with control characters escaped.
+  string text = 3;
+}
+
+message GetLaunchPreviewRequest {
+  // Stable job identifier.
+  string job_id = 1;
+  // Optional source run to compare.
+  string rerun_of = 2;
+}
+
+message GetLaunchPreviewResponse {
+  // Stable job identifier.
+  string job_id = 1;
+  // Optional source run.
+  string rerun_of = 2;
+  // Previewed service incarnation.
+  string service_id = 3;
+  // Previewed optimistic service version.
+  optional uint64 service_version = 4;
+  // Allowlisted source run snapshot, when it exists.
+  SpecSummary original = 5;
+  // Reason an original snapshot is absent.
+  string original_unavailable_reason = 6;
+  // Allowlisted fresh service snapshot.
+  SpecSummary current = 7;
+  // Differences between allowlisted fields.
+  map<string, VisibleChange> changed_fields = 8;
+  // Scope of the comparison.
+  string comparison_scope = 9;
+  // Next saved schedule occurrence.
+  google.protobuf.Timestamp next_due_at = 10;
+  // Whether the current snapshot passed launch checks.
+  bool can_start = 11;
+  // Stable admission block reason.
+  string block_reason = 12;
+  // Slot owner, when it prevented launch.
+  string blocking_run_id = 13;
+}
+
+message VisibleChange {
+  // Original allowlisted value encoded as JSON.
+  string original_json = 1;
+  // Current allowlisted value encoded as JSON.
+  string current_json = 2;
+}
+
+message StartRunRequest {
+  // Stable job identifier.
+  string job_id = 1;
+  // Optional source run for a rerun.
+  string rerun_of = 2;
+  // Service incarnation approved in the preview.
+  string service_id = 3;
+  // Optimistic version approved in the preview.
+  optional uint64 service_version = 4;
+  // Operator making the launch request.
+  string actor = 5;
+  // Operator trigger source, manual or rerun.
+  string source = 6;
+  // Required operation identity for idempotent replay.
+  string idempotency_key = 7;
+}
+
+message StartRunResponse {
+  // Durable result of the launch request.
+  Run run = 1;
+}
+
+message ResolveRunRequest {
+  // Run holding the uncertain slot.
+  string run_id = 1;
+  // Service incarnation shown in the resolution preview.
+  string service_id = 2;
+  // Service version shown in the preview when it exists.
+  optional uint64 service_version = 3;
+  // Whether the targeted service was observed removed.
+  bool service_removed = 4;
+  // Operator requesting resolution.
+  string actor = 5;
+  // Required operator justification.
+  string reason = 6;
+  // Required operation identity for idempotent replay.
+  string idempotency_key = 7;
+}
+
+message ResolveRunResponse {
+  // Run as recorded by the resolution operation.
+  Run run = 1;
+}
