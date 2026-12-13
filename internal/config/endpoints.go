@@ -12,14 +12,17 @@ import (
 
 func (g GRPC) validate() error {
 	tls := g.TLS
-	if g.Listen == "" {
-		if tls != (TLS{}) {
+	if strings.TrimSpace(g.Listen) == "" {
+		if tls.Enabled() {
 			return errors.New("grpc.tls requires grpc.listen")
 		}
 		return nil
 	}
-	if strings.TrimSpace(g.Listen) == "" || !validDNSName(tls.ClientDNSName) {
-		return errors.New("grpc.listen and a valid grpc.tls.clientDNSName are required")
+	if !tls.Enabled() {
+		return nil
+	}
+	if !validDNSName(tls.ClientDNSName) {
+		return errors.New("a valid grpc.tls.clientDNSName is required")
 	}
 	files := []struct{ field, path string }{
 		{"grpc.tls.certFile", tls.CertFile}, {"grpc.tls.keyFile", tls.KeyFile},

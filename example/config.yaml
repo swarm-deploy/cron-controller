@@ -9,9 +9,9 @@ scheduler:
   pollInterval: 2s
 healthServer:
   address: ":8081"
-# Enable the gRPC API with mutual TLS.
+# Enable the gRPC API (omit tls for plaintext on a trusted internal network, or set all tls fields for mutual TLS).
 # grpc:
-#   listen: ":8443"
+#   listen: ":9443"
 #   tls:
 #     certFile: /etc/cron-controller/tls/server.pem
 #     keyFile: /etc/cron-controller/tls/server-key.pem

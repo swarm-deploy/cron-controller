@@ -24,7 +24,7 @@ type Config struct {
 	Scheduler Scheduler `yaml:"scheduler"`
 	// HealthServer configures the health HTTP endpoint.
 	HealthServer HealthServer `yaml:"healthServer"`
-	// GRPC configures the optional mutual TLS API.
+	// GRPC configures the optional gRPC API.
 	GRPC GRPC `yaml:"grpc"`
 	// Registries configures allowed OCI registry endpoints.
 	Registries []Registry `yaml:"registries"`
@@ -66,11 +66,11 @@ type HealthServer struct {
 type GRPC struct {
 	// Listen enables the gRPC listener when set.
 	Listen string `yaml:"listen"`
-	// TLS contains the mutual TLS settings.
+	// TLS contains optional mutual TLS settings.
 	TLS TLS `yaml:"tls"`
 }
 
-// TLS contains API mutual TLS settings.
+// TLS contains optional API mutual TLS settings.
 type TLS struct {
 	// CertFile is the path to the server certificate.
 	CertFile string `yaml:"certFile"`
@@ -80,6 +80,14 @@ type TLS struct {
 	ClientCAFile string `yaml:"clientCAFile"`
 	// ClientDNSName is the required DNS identity of clients.
 	ClientDNSName string `yaml:"clientDNSName"`
+}
+
+// Enabled reports whether mutual TLS settings are configured.
+func (t TLS) Enabled() bool {
+	return strings.TrimSpace(t.CertFile) != "" ||
+		strings.TrimSpace(t.KeyFile) != "" ||
+		strings.TrimSpace(t.ClientCAFile) != "" ||
+		strings.TrimSpace(t.ClientDNSName) != ""
 }
 
 // Registry describes a trusted registry and its token endpoints.

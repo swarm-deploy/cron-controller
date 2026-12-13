@@ -162,6 +162,24 @@ func (f *fixture) client() pb.CronControllerServiceClient {
 	}))
 }
 
+func TestPlaintextGRPCWorksWhenTLSOmitted(t *testing.T) {
+	f := newFixture(t)
+	server, err := f.api.Listener(config.TLS{})
+	require.NoError(t, err)
+	listener := bufconn.Listen(1 << 20)
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		_ = listener.Close()
+		assert.NoError(t, <-done)
+	})
+	client := dial(t, listener, insecure.NewCredentials())
+	jobs, err := client.ListJobs(t.Context(), &pb.ListJobsRequest{})
+	require.NoError(t, err)
+	assert.Len(t, jobs.GetJobs(), 1)
+}
+
 func TestMutualTLSRequiresExactDNSAndUsage(t *testing.T) {
 	f := newFixture(t)
 	listener, ca := f.listener()

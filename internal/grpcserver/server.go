@@ -1,4 +1,4 @@
-// Package grpcserver exposes the controller's authenticated gRPC API.
+// Package grpcserver exposes the controller's gRPC API.
 package grpcserver
 
 import (
@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -34,8 +35,13 @@ func New(store *storage.Store, controller *engine.Engine, logs *collector.Collec
 	return &Server{store: store, engine: controller, collector: logs}
 }
 
-// Listener constructs a TLS-only gRPC server, with required verified client identity.
+// Listener constructs a gRPC server, requiring verified client identity when TLS is enabled.
 func (s *Server) Listener(cfg config.TLS) (*grpc.Server, error) {
+	if !cfg.Enabled() {
+		server := grpc.NewServer(grpc.WaitForHandlers(true))
+		pb.RegisterCronControllerServiceServer(server, s)
+		return server, nil
+	}
 	pair, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
 	if err != nil {
 		return nil, err
@@ -73,7 +79,7 @@ func verifyClient(name string) func(tls.ConnectionState) error {
 
 // Serve starts the configured API and stops it when the controller context ends.
 func (s *Server) Serve(ctx context.Context, cfg config.GRPC) error {
-	if cfg.Listen == "" {
+	if strings.TrimSpace(cfg.Listen) == "" {
 		return nil
 	}
 	server, err := s.Listener(cfg.TLS)
