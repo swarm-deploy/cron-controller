@@ -127,17 +127,14 @@ func (e *Engine) checkManualResolution(
 	if err != nil {
 		return observation{}, false, err
 	}
-	observed, err := e.observe(ctx, run.ServiceID, true, saved)
-	if err != nil || !safeManualResolution(run, observed, saved) {
-		return observed, false, nil
-	}
-	if job.CurrentServiceID != nil && *job.CurrentServiceID != run.ServiceID {
+	// A failed Docker observation cannot establish that the slot is safe to release.
+	observed, observeErr := e.observe(ctx, run.ServiceID, true, saved)
+	safe := observeErr == nil && safeManualResolution(run, observed, saved)
+	if safe && job.CurrentServiceID != nil && *job.CurrentServiceID != run.ServiceID {
 		current, currentErr := e.observe(ctx, *job.CurrentServiceID, true, nil)
-		if currentErr != nil || !safeCurrentBinding(current, *job.CurrentServiceID) {
-			return observed, false, nil
-		}
+		safe = currentErr == nil && safeCurrentBinding(current, *job.CurrentServiceID)
 	}
-	return observed, true, nil
+	return observed, safe, nil
 }
 
 func safeManualResolution(run domain.Run, observed observation, saved []domain.RunTask) bool {
