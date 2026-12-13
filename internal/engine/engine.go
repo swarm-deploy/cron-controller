@@ -141,89 +141,63 @@ func (e *Engine) Poll(ctx context.Context) error {
 		return fmt.Errorf("list due jobs: %w", err)
 	}
 	var obsFailed atomic.Bool
-	if pollErr := e.runPollItems(ctx, groupPollWork(heldRuns, dueJobs), true, &obsFailed); pollErr != nil {
+	if pollErr := e.runPollItems(ctx, heldRuns, dueJobs, &obsFailed); pollErr != nil {
 		return pollErr
 	}
 	e.reconciled(ctx, obsFailed.Load())
 	return nil
 }
 
-type pollWork struct {
-	jobID string
-	held  []domain.Run
-	due   *domain.Job
-}
+func (e *Engine) runPollItems(ctx context.Context, held []domain.Run, due []domain.Job, obsFailed *atomic.Bool) error {
+	// The one_holder index guarantees at most one slot owner per job.
+	holders := make(map[string]string, len(held))
+	for _, run := range held {
+		holders[run.JobID] = run.ID
+	}
 
-func groupPollWork(heldRuns []domain.Run, dueJobs []domain.Job) []pollWork {
-	byJob := make(map[string]*pollWork, len(heldRuns)+len(dueJobs))
-	order := make([]string, 0, len(heldRuns)+len(dueJobs))
-	ensure := func(jobID string) *pollWork {
-		if entry, exists := byJob[jobID]; exists {
-			return entry
-		}
-		entry := &pollWork{jobID: jobID}
-		byJob[jobID] = entry
-		order = append(order, jobID)
-		return entry
-	}
-	for i := range dueJobs {
-		entry := ensure(dueJobs[i].ID)
-		entry.due = &dueJobs[i]
-	}
-	for _, run := range heldRuns {
-		entry := ensure(run.JobID)
-		entry.held = append(entry.held, run)
-	}
-	items := make([]pollWork, 0, len(order))
-	for _, jobID := range order {
-		items = append(items, *byJob[jobID])
-	}
-	return items
-}
-
-func (e *Engine) runPollItems(ctx context.Context, items []pollWork, launch bool, obsFailed *atomic.Bool) error {
-	if len(items) == 0 {
-		return nil
-	}
-	workers := min(len(items), maxPollWorkers)
-	queue := make(chan int, len(items))
-	for i := range items {
-		queue <- i
-	}
-	close(queue)
-	errs := make([]error, len(items))
 	var wg sync.WaitGroup
-	for range workers {
+	slots := make(chan struct{}, maxPollWorkers)
+	errs := make([]error, len(due)+len(held))
+	submit := func(i int, jobID, runID string, job *domain.Job) {
+		slots <- struct{}{}
 		wg.Go(func() {
-			for idx := range queue {
-				errs[idx] = e.runPollItem(ctx, items[idx], launch, obsFailed)
-			}
+			defer func() { <-slots }()
+			errs[i] = e.pollJob(ctx, jobID, runID, job, obsFailed)
 		})
+	}
+
+	// Reconcile a due job and its holder under the same lock, before background work.
+	for i := range due {
+		id := due[i].ID
+		submit(i, id, holders[id], &due[i])
+		delete(holders, id)
+	}
+	for i, run := range held {
+		if _, pending := holders[run.JobID]; pending {
+			submit(len(due)+i, run.JobID, run.ID, nil)
+		}
 	}
 	wg.Wait()
 	return errors.Join(errs...)
 }
 
-func (e *Engine) runPollItem(
-	ctx context.Context, item pollWork, launch bool, obsFailed *atomic.Bool,
-) error {
-	unlock := e.jobLocks.lock(item.jobID)
+func (e *Engine) pollJob(ctx context.Context, jobID, runID string, due *domain.Job, obsFailed *atomic.Bool) error {
+	unlock := e.jobLocks.lock(jobID)
 	defer unlock()
-	for _, run := range item.held {
-		fresh, err := e.store.Run(ctx, run.ID)
-		if isMissing(err) || (err == nil && !fresh.HoldsSlot) {
-			continue
+	if runID != "" {
+		run, err := e.store.Run(ctx, runID)
+		if err != nil && !isMissing(err) {
+			return fmt.Errorf("reload held run %s (job %s): %w", runID, jobID, err)
 		}
-		if err != nil {
-			return fmt.Errorf("reload held run %s (job %s): %w", run.ID, item.jobID, err)
-		}
-		if reconcileErr := e.reconcileRun(ctx, fresh, obsFailed); reconcileErr != nil {
-			return fmt.Errorf("reconcile held run %s (job %s): %w", run.ID, item.jobID, reconcileErr)
+		if err == nil && run.HoldsSlot {
+			if reconcileErr := e.reconcileRun(ctx, run, obsFailed); reconcileErr != nil {
+				return fmt.Errorf("reconcile held run %s (job %s): %w", runID, jobID, reconcileErr)
+			}
 		}
 	}
-	if item.due != nil {
-		if err := e.processJobDue(ctx, *item.due, launch, obsFailed); err != nil {
-			return fmt.Errorf("process due job %s: %w", item.jobID, err)
+	if due != nil {
+		if err := e.processJobDue(ctx, *due, true, obsFailed); err != nil {
+			return fmt.Errorf("process due job %s: %w", jobID, err)
 		}
 	}
 	return nil

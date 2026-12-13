@@ -23,14 +23,6 @@ func (e *Engine) processDue(ctx context.Context, launch bool, obsFailed *atomic.
 }
 
 func (e *Engine) processJobDue(ctx context.Context, job domain.Job, launch bool, obsFailed *atomic.Bool) error {
-	fresh, err := e.store.Job(ctx, job.ID)
-	if isMissing(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	job = fresh
 	if !hasValidSchedule(job) || job.NextDueAt == nil {
 		return nil
 	}
@@ -46,8 +38,7 @@ func (e *Engine) processJobDue(ctx context.Context, job domain.Job, launch bool,
 		}
 		job = updated
 		now = e.now()
-		if !hasValidSchedule(job) || job.NextDueAt == nil || job.NextDueAt.After(now) ||
-			now.Sub(job.NextDueAt.Time) >= dueTolerance {
+		if job.NextDueAt == nil || job.NextDueAt.After(now) {
 			return nil
 		}
 	}
@@ -61,10 +52,14 @@ func (e *Engine) processJobDue(ctx context.Context, job domain.Job, launch bool,
 		}
 		return err
 	}
-	serviceID := run.ServiceID
-	job.CurrentServiceID = &serviceID
 	_, err = e.dispatch(ctx, job, run, nil, obsFailed)
 	return err
+}
+
+func sameSchedule(job, current domain.Job) bool {
+	return hasValidSchedule(current) && current.NextDueAt != nil &&
+		value(job.CurrentServiceID) == value(current.CurrentServiceID) &&
+		job.ScheduleExpr == current.ScheduleExpr && job.EffectiveTZ == current.EffectiveTZ
 }
 
 func (e *Engine) reserveScheduled(
@@ -73,7 +68,7 @@ func (e *Engine) reserveScheduled(
 	var run domain.Run
 	err := e.store.WithinTransaction(ctx, func(ctx context.Context) error {
 		current, err := e.store.Job(ctx, job.ID)
-		if isMissing(err) || (err == nil && (!hasValidSchedule(current) || current.NextDueAt == nil ||
+		if isMissing(err) || (err == nil && (!sameSchedule(job, current) ||
 			current.NextDueAt.After(now) || now.Sub(current.NextDueAt.Time) >= dueTolerance)) {
 			return nil
 		}
@@ -111,13 +106,15 @@ func (e *Engine) recordMissed(
 	var updated domain.Job
 	err := e.store.WithinTransaction(ctx, func(ctx context.Context) error {
 		current, err := e.store.Job(ctx, job.ID)
-		if isMissing(err) || (err == nil && (!hasValidSchedule(current) || current.NextDueAt == nil ||
-			now.Sub(current.NextDueAt.Time) < dueTolerance)) {
-			updated = current
+		if isMissing(err) || (err == nil && !sameSchedule(job, current)) {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if current.NextDueAt.After(expiredAt) {
+			updated = current
+			return nil
 		}
 		due := parsed.EnumerateDue(current.NextDueAt.Add(-time.Nanosecond), expiredAt, maxMissed)
 		due = trimMissed(due, e.cutoff(now))
